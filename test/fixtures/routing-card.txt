@@ -1,0 +1,10 @@
+- 📬 **发往**：Runner (demo-run)
+- **项目：** Demo Solver
+预期报告匹配模式：`*_runner_*.md`
+回传目标：Planner
+回传模式：Summary + Path
+---
+# 验证合成数据
+
+- **保留** 格式
+- Title: literal body text

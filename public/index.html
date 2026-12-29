@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>triad-relay · 任务看板</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true">
+    <symbol id="route" viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="18" r="3"/><path d="M9 6h7a3 3 0 0 1 0 6H8a3 3 0 0 0 0 6h7"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="bell" viewBox="0 0 24 24"><path d="M5 10a7 7 0 0 1 14 0c0 4 2 5 2 7H3c0-2 2-3 2-7Zm5 10a3 3 0 0 0 4 0"/></symbol>
+    <symbol id="audio" viewBox="0 0 24 24"><path d="M3 9h4l5-5v16l-5-5H3zM16 8q4 4 0 8M19 5q7 7 0 14"/></symbol>
+    <symbol id="stack" viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+    <symbol id="send" viewBox="0 0 24 24"><path d="m3 10 18-7-7 18-3-8zM11 13 21 3"/></symbol>
+    <symbol id="paste" viewBox="0 0 24 24"><rect x="8" y="2" width="8" height="5" rx="2"/><path d="M8 5H5a1 1 0 0 0-1 1v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a1 1 0 0 0-1-1h-3M8 12h8M8 16h6"/></symbol>
+    <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+    <symbol id="reply" viewBox="0 0 24 24"><path d="M20 5v6a4 4 0 0 1-4 4H4m5-5-5 5 5 5"/></symbol>
+    <symbol id="history" viewBox="0 0 24 24"><path d="M3 4v6h6M3 10a9 9 0 1 1 1 7M12 7v5l3 2"/></symbol>
+    <symbol id="tray" viewBox="0 0 24 24"><path d="M3 13l3-9h12l3 9v7H3zM3 13h5l2 3h4l2-3h5"/></symbol>
+  </svg>
+  <header class="top">
+    <div class="wrap toolbar">
+      <h1><svg class="brand" viewBox="0 0 36 36" aria-hidden="true"><path d="M2 24 14 4h8L10 24zM13 24 24 6l4 7-7 11zM6 32l3-5h14l6-10 5 8-4 7z"/></svg>triad-relay</h1>
+      <span id="live" role="status">重连中</span>
+      <div class="tools">
+        <button id="sound" role="switch" aria-checked="false" disabled><svg><use href="#audio"/></svg>提示音<span class="toggle"></span></button>
+        <button id="test"><svg><use href="#bell"/></svg>测试通知</button>
+      </div>
+    </div>
+  </header>
+  <main class="wrap">
+    <nav aria-label="项目筛选" id="projects"></nav>
+    <details class="panel composer" open>
+      <summary><svg><use href="#route"/></svg>路由卡快速建单<svg class="chevron"><use href="#down"/></svg></summary>
+      <form id="create">
+        <div class="entry">
+          <div class="input-head"><label for="card">路由卡</label><button type="button" class="link" id="paste"><svg><use href="#paste"/></svg>粘贴</button></div>
+          <textarea id="card" spellcheck="false" placeholder="发往：Agent / 讨论串&#10;项目：项目名称&#10;预期报告：*_review.md&#10;回传目标：Planner&#10;&#10;在此粘贴路由卡，自动解析并填充右侧字段"></textarea>
+        </div>
+        <div class="fields">
+          <label class="medium">项目<select name="projectId" required></select></label>
+          <label class="large">任务标题<input name="title" required placeholder="输入任务标题"></label>
+          <label class="medium">预期报告匹配模式<input name="expectedPattern" placeholder="例如 *_review.md" spellcheck="false"></label>
+          <label class="small">发往 Agent<input name="targetAgent" required placeholder="Agent 名称"></label>
+          <label class="small">目标线程<input name="targetThread" placeholder="可选"></label>
+          <label class="small">回传目标<input name="relayTarget" required placeholder="接收方 / 讨论串"></label>
+          <label class="small">回传模式<select name="relayMode">
+            <option value="ack_only">Ack Only</option>
+            <option value="summary_path" selected>Summary + Path</option>
+            <option value="full_paste">Full Paste</option>
+          </select></label>
+          <label class="full">指令正文<textarea name="instructionText" rows="2" required placeholder="粘贴或输入派发指令"></textarea></label>
+        </div>
+        <div class="form-actions">
+          <span id="hint" aria-live="polite">支持中英文路由卡，也可直接填写任务信息</span>
+          <button type="submit" value="queue"><svg><use href="#plus"/></svg>建单（待派发）</button>
+          <button type="submit" value="dispatch" class="primary"><svg><use href="#send"/></svg>一键建单并复制派发</button>
+        </div>
+      </form>
+    </details>
+    <section class="panel tray" id="tray" hidden>
+      <h2><svg><use href="#tray"/></svg>未匹配报告<span class="count"></span></h2>
+      <div id="reports"></div>
+    </section>
+    <div class="board">
+      <section class="lane queued">
+        <h2><svg><use href="#clock"/></svg>待派发<span class="count">0</span><small>QUEUED</small></h2>
+        <div id="QUEUED" class="cards"></div>
+        <div class="empty"><svg><use href="#stack"/></svg>暂无待派发任务</div>
+      </section>
+      <section class="lane running">
+        <h2><svg><use href="#pulse"/></svg>运行中<span class="count">0</span><small>RUNNING</small></h2>
+        <div id="RUNNING" class="cards"></div>
+        <div class="empty"><svg><use href="#pulse"/></svg>暂无运行中任务</div>
+      </section>
+      <section class="lane ready">
+        <h2><svg><use href="#reply"/></svg>已完成 · 未贴回<span class="count">0</span><small>READY_TO_RELAY</small></h2>
+        <div id="READY_TO_RELAY" class="cards"></div>
+        <div class="empty"><svg><use href="#tray"/></svg>暂无待贴回报告</div>
+      </section>
+    </div>
+    <details class="panel history">
+      <summary><svg><use href="#history"/></svg>已贴回 · 已闭环<span class="count">0</span><small>RELAYED</small><svg class="chevron"><use href="#down"/></svg></summary>
+      <div id="RELAYED" class="cards"></div>
+    </details>
+  </main>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

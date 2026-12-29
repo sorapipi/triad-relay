@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node-version: [18, 20, 22]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Verify zero dependencies
+        run: node -e "const assert=require('node:assert/strict');const pkg=require('./package.json');assert.deepEqual(pkg.dependencies,{});assert.deepEqual(pkg.devDependencies,{})"
+      - name: Run tests
+        run: node --test
+      - name: Validate example configuration
+        run: node bin/triad-relay.mjs --check-config --config config.example.json
+      - name: Scan for private data
+        run: node scripts/privacy-scan.mjs --root .

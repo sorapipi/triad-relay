@@ -1,0 +1,21 @@
+{
+  "name": "triad-relay",
+  "version": "1.0.0",
+  "description": "Local task board and read-only report watcher for multi-agent handoffs with Triad Protocol.",
+  "keywords": ["triad-protocol", "multi-agent", "handoff", "localhost", "report-watcher"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sorapipi/triad-relay"
+  },
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=18.0.0" },
+  "bin": { "triad-relay": "./bin/triad-relay.mjs" },
+  "scripts": {
+    "start": "node bin/triad-relay.mjs",
+    "test": "node --test",
+    "privacy-scan": "node scripts/privacy-scan.mjs --root ."
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}

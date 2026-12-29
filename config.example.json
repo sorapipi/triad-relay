@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "server": { "host": "127.0.0.1", "port": 4173 },
+  "stateFile": "./state.json",
+  "watcher": {
+    "debounceMs": 450,
+    "quiescenceMs": 300,
+    "partialPollIntervalMs": 1500,
+    "partialMaxWaitMs": 60000,
+    "tailBytes": 4096,
+    "scanExistingOnStart": true,
+    "ignoredPatterns": ["README.md", "README.txt", ".DS_Store", "*.tmp", "*.part"]
+  },
+  "notifications": { "enabled": true, "sound": true, "browserAudio": true },
+  "projects": [
+    {
+      "id": "demo-solver",
+      "name": "Demo Solver",
+      "color": "#2563eb",
+      "reportsDir": "./examples/demo-reports-box",
+      "defaultRelayMode": "summary_path"
+    },
+    {
+      "id": "demo-protocol",
+      "name": "Demo Protocol",
+      "color": "#7c3aed",
+      "reportsDir": "C:/path/to/your-project-reports-box",
+      "defaultRelayMode": "ack_only"
+    }
+  ]
+}
