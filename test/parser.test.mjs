@@ -139,11 +139,13 @@ test('legacy status normalization and unknown Markdown fallback', async () => {
 });
 
 test('routing card preserves Markdown and distinguishes field decoration from wildcards', async () => {
-  const text = await fixture('routing-card.txt');
-  assert.deepEqual(parseRoutingCard(text, [project]), {
-    targetAgent: 'Runner', targetThread: 'demo-run', projectId: project.id, expectedPattern: '*_runner_*.md',
-    relayTarget: 'Planner', relayMode: 'summary_path', title: '验证合成数据', instructionText: text.split('---\n')[1],
-  });
+  const lf = await fixture('routing-card.txt');
+  for (const text of [lf, lf.replace(/\r?\n/g, '\r\n')]) {
+    assert.deepEqual(parseRoutingCard(text, [project]), {
+      targetAgent: 'Runner', targetThread: 'demo-run', projectId: project.id, expectedPattern: '*_runner_*.md',
+      relayTarget: 'Planner', relayMode: 'summary_path', title: '验证合成数据', instructionText: text.split(/---\r?\n/)[1],
+    });
+  }
   const body = '  indented\r\n\r\n**line**\r\nTitle: do not parse\r\n';
   for (const separator of ['Prompt:\r\n', '指令正文：\r\n', '\r\n', '---\r\n']) {
     const card = parseRoutingCard('To: Runner / abc\r\nProject: DEMO-SOLVER\r\n' + separator + body, [project]);
