@@ -98,6 +98,55 @@
       <div id="RELAYED" class="cards"></div>
     </details>
   </main>
+  <dialog id="project-dialog" aria-labelledby="project-heading">
+    <h2 id="project-heading"><svg><use href="#plus"/></svg>添加项目</h2>
+    <form id="project-form">
+      <label>分类前缀
+        <select id="new-prefix">
+          <option value="">无前缀</option>
+          <option value="OpenSource">[OSS]</option>
+          <option value="PhD">[PhD]</option>
+        </select>
+      </label>
+      <label>显示名称<input id="new-name" required maxlength="80" placeholder="项目名称" autofocus></label>
+      <div class="project-identity full">
+        <label>项目 ID
+          <input id="new-id" required maxlength="48" pattern="[a-z0-9][a-z0-9_\-]{0,47}" spellcheck="false"
+            title="以小写字母或数字开头，可包含小写字母、数字、下划线和短横线" placeholder="自动生成，可修改">
+        </label>
+        <label>主题颜色<input id="new-color" type="color"></label>
+      </div>
+      <label class="full">报告盒方式
+        <select id="new-mode">
+          <option value="sibling">同级自动新建</option>
+          <option value="share">复用已有项目的共享报告盒</option>
+          <option value="custom">自定义路径</option>
+        </select>
+      </label>
+      <label class="full" id="reference-row">参考项目<select id="new-reference"></select></label>
+      <p class="full" id="box-preview"></p>
+      <div class="full" id="custom-row" hidden>
+        <label>报告盒路径<input id="new-directory" placeholder="绝对路径或相对于配置文件的路径" spellcheck="false"></label>
+        <label class="check"><input type="checkbox" id="new-mkdir" checked>目录不存在时自动创建</label>
+      </div>
+      <label class="full">默认回传模式
+        <select id="new-relay">
+          <option value="summary_path">Summary + Path</option>
+          <option value="ack_only">Ack Only</option>
+          <option value="full_paste">Full Paste</option>
+        </select>
+      </label>
+      <div class="full" id="threads-row" hidden>
+        <label class="check"><input type="checkbox" id="new-threads">同时登记当前目标会话与回传目标</label>
+        <p id="threads-preview"></p>
+      </div>
+      <p class="full RED" id="project-error" role="alert" hidden></p>
+      <div class="form-actions">
+        <button type="button" id="cancel-project">取消</button>
+        <button type="submit" class="primary" id="save-project">保存并立即监听</button>
+      </div>
+    </form>
+  </dialog>
   <div id="toast" role="status" hidden></div>
 </body>
 </html>

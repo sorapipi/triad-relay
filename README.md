@@ -56,7 +56,9 @@ copy config.example.json config.json
 cp config.example.json config.json
 ```
 
-Edit `config.json`. Keep at least one project, point each `reportsDir` at an existing report box and remove unused examples. Relative paths resolve from the configuration file. Keep `stateFile` outside all watched directories. A missing directory shows `MISSING_DIR` without stopping other projects. Correct the path and restart.
+Edit `config.json`. Keep at least one project, point each `reportsDir` at an existing report box and remove unused examples. Relative paths resolve from the configuration file. Keep `stateFile` outside all watched directories. A missing directory shows `MISSING_DIR` without stopping other projects. Create the directory and click **重载配置**, or save a corrected path.
+
+Choose **+ 新增项目** on the project bar or **+ 添加项目** beside an unknown project. Create a sibling `<id>-reports-box`, share a reference project's inbox, or enter a custom path with optional directory creation. Review the suggested sessions and save to start watching immediately. The board selects the new project and keeps your draft.
 
 Projects can share a `reportsDir`. The board watches each resolved directory once and chooses one winning task across its projects. An unmatched report appears once and is visible under every project in that group.
 
@@ -129,7 +131,7 @@ In `notifications`, `enabled` controls automatic desktop alerts, `sound` request
 | Browser requests | Every request checks `Host` against the actual port. Writes check `Origin` and `Sec-Fetch-Site` when present. The JSON limit is 256 KiB. |
 | Rendering | Strict CSP, a fixed asset allowlist and DOM text nodes. No `innerHTML` or inline scripts. |
 | Desktop alerts | `execFile` with `shell: false`. Fixed PowerShell reads environment variables and escapes XML. macOS and Linux receive text as separate arguments after `--`. |
-| Storage | Report boxes stay read-only. Local state can contain prompts, paths and summaries. Keep configuration, state, backups and logs out of version control. |
+| Storage | Adding a project can create a directory. Monitoring never changes report files. Board previews show filenames and retrieve the full path only when you copy. Local state can contain prompts, paths and summaries. Keep configuration, state, backups and logs out of version control. |
 
 Use the board on a trusted machine. Loopback access does not authenticate other local processes. Keep blind review materials isolated and check the destination before sharing a report path or summary.
 

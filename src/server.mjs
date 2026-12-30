@@ -1,13 +1,13 @@
 import http from 'node:http';
 import { watch } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { parseRoutingCard } from './parser.mjs';
 import { StateError } from './state.mjs';
 import {
   ConfigError, fileNameKey, groupInboxes, loadConfig, publicThreads, readConfigSource,
-  saveConfigSource, THREAD_KEYS, validateConfig,
+  containsFile, saveConfigSource, THREAD_KEYS, validateConfig, validProjectColor, validProjectId, VALID_RELAY_MODES,
 } from './config.mjs';
 
 const LIMIT = 256 * 1024;
@@ -111,22 +111,112 @@ function publicStatus({ projectId, watcherStatus, error }) {
   return { projectId, watcherStatus, ...(error && { error }) };
 }
 
-function threadEdit(id, body) {
-  const { agent, thread } = body;
-  if (!THREAD_KEYS.includes(agent)) throw new RequestError(400, 'INVALID_AGENT');
-  if (typeof thread !== 'string' || thread.trim().length > 160 ||
+// Full report paths are needed only when the user explicitly copies a handoff.
+function publicReport(report) {
+  if (!report) return report;
+  const { filePath, ...visible } = report;
+  return visible;
+}
+
+function publicTask(task) {
+  if (!task.report?.filePath) return task;
+  const file = task.report.filePath.replace(/[\r\n\u2028\u2029]+/g, ' ');
+  const relayPayload = task.relayPayload.replaceAll(file, () => task.report.fileName);
+  return { ...task, report: publicReport(task.report), relayPayload };
+}
+
+function threadLabel(agent, thread) {
+  if (!THREAD_KEYS.includes(agent) || typeof thread !== 'string' || thread.trim().length > 160 ||
       publicThreads({ [agent]: thread })[agent] === undefined ||
       publicThreads({ [agent]: thread.trim() })[agent] === undefined) {
     throw new RequestError(400, 'INVALID_THREAD');
   }
+  return thread.trim();
+}
+
+function threadEdit(id, body) {
+  const { agent, thread } = body;
+  if (!THREAD_KEYS.includes(agent)) throw new RequestError(400, 'INVALID_AGENT');
   if (Object.keys(body).some(key => key !== 'agent' && key !== 'thread')) {
     throw new RequestError(400, 'INVALID_BODY');
   }
-  return { id, agent, thread: thread.trim() };
+  return { id, agent, thread: threadLabel(agent, thread) };
+}
+
+const cleanText = value => typeof value === 'string' && !/[\x00-\x1f\x7f-\x9f]/.test(value);
+const projectFields = ['id', 'name', 'color', 'defaultRelayMode', 'reportsDirMode', 'category', 'threads'];
+
+function newProject(body, current, base) {
+  const { id, name, color, defaultRelayMode = 'summary_path', reportsDirMode: mode, threads, category } = body;
+  const allowed = projectFields.concat(mode === 'custom' ? ['reportsDir', 'createDir'] : ['referenceProjectId']);
+  if (Object.keys(body).some(key => !allowed.includes(key))) throw new RequestError(400, 'INVALID_BODY');
+  if (!validProjectId(id)) throw new RequestError(400, 'INVALID_PROJECT_ID');
+  if (current.projects.some(p => p.id === id)) throw new RequestError(409, 'PROJECT_EXISTS');
+  if (!cleanText(name) || !name.trim() || name.trim().length > 80) throw new RequestError(400, 'INVALID_PROJECT_NAME');
+  if (!validProjectColor(color)) throw new RequestError(400, 'INVALID_COLOR');
+  if (!VALID_RELAY_MODES.includes(defaultRelayMode)) throw new RequestError(400, 'INVALID_RELAY_MODE');
+  if (!['sibling', 'share', 'custom'].includes(mode)) throw new RequestError(400, 'INVALID_REPORTS_DIR_MODE');
+  const project = { id, name: name.trim(), color, defaultRelayMode };
+  if (category !== undefined) {
+    if (!cleanText(category) || category.trim().length > 32) throw new RequestError(400, 'INVALID_CATEGORY');
+    project.category = category.trim();
+  }
+  if (threads !== undefined) {
+    if (!threads || typeof threads !== 'object' || Array.isArray(threads)) throw new RequestError(400, 'INVALID_THREAD');
+    project.threads = Object.fromEntries(Object.entries(threads).map(([k, v]) => [k, threadLabel(k, v)]));
+  }
+  let dir;
+  if (mode === 'custom') {
+    if (!cleanText(body.reportsDir) || !body.reportsDir.trim() ||
+        (body.createDir !== undefined && typeof body.createDir !== 'boolean')) {
+      throw new RequestError(400, 'INVALID_REPORTS_DIR');
+    }
+    const input = body.reportsDir.trim();
+    if (/^[a-z]:[\\/]*$/i.test(input) || /^[\\/]{2}[?.][\\/]/.test(input)) {
+      throw new RequestError(400, 'INVALID_REPORTS_DIR');
+    }
+    dir = path.resolve(base, input);
+  } else {
+    const ref = current.projects.find(p => p.id === body.referenceProjectId);
+    if (!ref) throw new RequestError(404, 'REFERENCE_PROJECT_NOT_FOUND');
+    dir = mode === 'share' ? ref.reportsDir : path.join(path.dirname(ref.reportsDir), id + '-reports-box');
+  }
+  if (dir === path.parse(dir).root) throw new RequestError(400, 'INVALID_REPORTS_DIR');
+  project.reportsDir = (path.relative(base, dir) || '.').split(path.sep).join('/');
+  return project;
+}
+
+// Resolve an existing ancestor even when the new directory or state file is absent.
+async function physicalPath(file) {
+  try {
+    return await realpath(file);
+  } catch (error) {
+    const parent = path.dirname(file);
+    if (error.code !== 'ENOENT' || parent === file) throw error;
+    return path.join(await physicalPath(parent), path.basename(file));
+  }
+}
+
+async function prepareInbox(dir, create, stateFiles) {
+  try {
+    const existing = await stat(dir).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (existing && !existing.isDirectory()) throw new RequestError(400, 'REPORTS_DIR_IS_FILE');
+    const physical = await physicalPath(dir);
+    if (physical === path.parse(physical).root) throw new RequestError(400, 'INVALID_REPORTS_DIR');
+    for (const file of new Set(stateFiles)) {
+      if (containsFile(physical, await physicalPath(file))) throw new RequestError(400, 'INVALID_REPORTS_DIR');
+    }
+    if (!existing && create) await mkdir(dir, { recursive: true });
+  } catch (error) {
+    if (error instanceof RequestError) throw error;
+    throw new RequestError(400, 'INVALID_REPORTS_DIR');
+  }
 }
 
 export function createRelayServer({
-  config, stateStore, watcher, version = '1.2.0',
+  config, stateStore, watcher, version = '1.3.0',
   configPath, configuredPort = config.server.port,
   notifier = { notifyTaskReady: noop, sendTest: noop },
 }) {
@@ -150,11 +240,13 @@ export function createRelayServer({
 
   function overview() {
     const watcherStatuses = watcher.getStatuses().map(publicStatus);
-    const projects = config.projects.map(({ id, name, color, defaultRelayMode, threads }) => {
+    const projects = config.projects.map(({ id, name, color, defaultRelayMode, threads, category }) => {
       const status = watcherStatuses.find(item => item.projectId === id);
       return {
         id, name, color, defaultRelayMode, watcherStatus: status?.watcherStatus ?? 'STARTING',
         inboxGroup: byProject.get(id).primaryId, threads: publicThreads(threads),
+        // Only the two built-in display groups are public. Keep private extension labels on disk.
+        ...(['OpenSource', 'OSS', 'PhD'].includes(category) && { category }),
         ...(status?.error && { error: status.error }),
       };
     });
@@ -165,7 +257,8 @@ export function createRelayServer({
     const { tasks, unmatchedReports } = stateStore.getBoardState();
     const { enabled, sound, browserAudio } = config.notifications;
     return {
-      ...overview(), notifications: { enabled, sound, browserAudio }, tasks, unmatchedReports,
+      ...overview(), notifications: { enabled, sound, browserAudio },
+      tasks: tasks.map(publicTask), unmatchedReports: unmatchedReports.map(publicReport),
       serverTime: new Date().toISOString(),
     };
   }
@@ -184,7 +277,10 @@ export function createRelayServer({
     if (!/^[\w:-]+$/.test(event)) throw new Error('Invalid event name');
     // A reload publishes all watcher statuses in one consistent snapshot.
     if (switching && event === 'watcher:status') return;
-    const payload = frame(event, event === 'watcher:status' ? publicStatus(data) : data);
+    const visible = event === 'watcher:status' ? publicStatus(data) : { ...data };
+    if (data.task) visible.task = publicTask(data.task);
+    if (data.report) visible.report = publicReport(data.report);
+    const payload = frame(event, visible);
     for (const client of clients) send(client, payload);
     if (event === 'task:ready' && config.notifications.enabled && data.task.source !== 'manual') {
       const { task } = data;
@@ -202,7 +298,7 @@ export function createRelayServer({
     return new RequestError(400, 'CONFIG_RELOAD_FAILED', message);
   }
 
-  async function applyConfig({ edit, automatic } = {}) {
+  async function applyConfig({ edit, add, automatic } = {}) {
     if (stopping) throw new RequestError(503, 'SERVER_STOPPING');
     if (!resolvedConfigPath) throw new RequestError(400, 'NO_CONFIG_FILE');
     try {
@@ -213,14 +309,18 @@ export function createRelayServer({
       }
       let source;
       let next;
-      if (edit) {
+      if (edit || add) {
         source = await readConfigSource(resolvedConfigPath);
         const base = path.dirname(resolvedConfigPath);
-        validateConfig(source.raw, base);
-        const project = source.raw.projects.find(p => p.id === edit.id);
-        if (!project) throw new RequestError(404, 'PROJECT_NOT_FOUND');
-        project.threads ??= {};
-        project.threads[edit.agent] = edit.thread;
+        const current = validateConfig(source.raw, base);
+        if (add) {
+          source.raw.projects.push(newProject(add, current, base));
+        } else {
+          const project = source.raw.projects.find(p => p.id === edit.id);
+          if (!project) throw new RequestError(404, 'PROJECT_NOT_FOUND');
+          project.threads ??= {};
+          project.threads[edit.agent] = edit.thread;
+        }
         next = validateConfig(source.raw, base);
       } else {
         lastWrite = undefined;
@@ -229,34 +329,37 @@ export function createRelayServer({
       const restart = next.server.port !== configuredPort || fileNameKey(next.stateFile) !== fileNameKey(stateFile);
       // Recheck the read-only boundary against the actual store, even if the
       // edited file also specified a different stateFile. Keep CLI overrides.
-      next.server.port = requestedPort;
-      next.stateFile = stateFile;
-      const effective = validateConfig(next);
+      const effective = validateConfig({ ...next, server: { ...next.server, port: requestedPort }, stateFile });
       const groups = groupInboxes(effective.projects);
       const threadsOnly = edit && isDeepStrictEqual(effective, {
         ...config, projects: config.projects.map(p => p.id === edit.id ?
           { ...p, threads: { ...p.threads, [edit.agent]: edit.thread } } : p),
       });
-      const written = edit && await saveConfigSource(resolvedConfigPath, source);
+      if (add) {
+        const create = add.reportsDirMode === 'sibling' || (add.reportsDirMode === 'custom' && add.createDir !== false);
+        await prepareInbox(effective.projects.at(-1).reportsDir, create, [next.stateFile, stateFile]);
+      }
+      if (source) lastWrite = await saveConfigSource(resolvedConfigPath, source);
       switching = true;
       if (threadsOnly) await stateStore.setProjects(effective.projects);
       else await watcher.reload(effective);
       config = effective;
       byProject = groups.byProject;
       notifier.setOptions?.(config.notifications);
+      const state = snapshot();
       if (edit) {
-        lastWrite = written;
-        const state = snapshot();
         broadcast('snapshot', state);
         return { ok: true, project: state.projects.find(p => p.id === edit.id) };
       }
       const result = { projectCount: config.projects.length, warnings: restart ? [RESTART_WARNING] : [] };
       // Deliver both frames together even when a large snapshot causes backpressure.
-      const update = frame('snapshot', snapshot()) + frame('config:reloaded', result);
+      const update = frame('snapshot', state) + frame('config:reloaded', result);
       for (const client of clients) send(client, update);
+      if (add) return { ok: true, project: state.projects.at(-1) };
       return { ok: true, ...result };
     } catch (error) {
       if (error instanceof RequestError) throw error;
+      if (add && error.field === 'stateFile inside reportsDir') throw new RequestError(400, 'INVALID_REPORTS_DIR');
       lastWrite = undefined;
       throw reloadFailure(error);
     } finally {
@@ -265,7 +368,7 @@ export function createRelayServer({
   }
 
   function reloadConfig(options) {
-    if (!options?.edit) clearTimeout(reloadTimer);
+    if (!options?.edit && !options?.add) clearTimeout(reloadTimer);
     const operation = reloadQueue.then(() => applyConfig(options));
     // The next save must still run after an invalid edit. Automatic failures
     // are reported via SSE, while a manual caller receives the original error.
@@ -331,7 +434,7 @@ export function createRelayServer({
       projectId: task.projectId, task, report: task.report,
       ...(event === 'task:ready' && { groupProjectIds: byProject.get(task.projectId)?.groupProjectIds }),
     });
-    json(res, 200, { task });
+    json(res, 200, { task: publicTask(task) });
   }
 
   async function respond(req, res) {
@@ -350,6 +453,9 @@ export function createRelayServer({
     if (method === 'POST' && route === '/api/config/reload') {
       return json(res, 200, await reloadConfig());
     }
+    if (method === 'POST' && route === '/api/projects') {
+      return json(res, 201, await reloadConfig({ add: body }));
+    }
     const threads = /^\/api\/projects\/([^/]+)\/threads$/.exec(route);
     if (method === 'PATCH' && threads) {
       const edit = threadEdit(threads[1], body);
@@ -367,6 +473,19 @@ export function createRelayServer({
         return json(res, 200, snapshot());
       case 'GET /api/events':
         return subscribe(res);
+      case 'POST /api/copy': {
+        if (Object.keys(body).length !== 1) throw new RequestError(400, 'INVALID_BODY');
+        if (typeof body.taskId === 'string') {
+          const task = stateStore.getTask(body.taskId);
+          if (!task) throw new RequestError(404, 'TASK_NOT_FOUND');
+          if (task.status !== 'READY_TO_RELAY') throw new RequestError(409, 'INVALID_TRANSITION');
+          return json(res, 200, { text: task.relayPayload });
+        }
+        if (typeof body.reportId !== 'string') throw new RequestError(400, 'INVALID_BODY');
+        const report = stateStore.getBoardState().unmatchedReports.find(r => r.id === body.reportId);
+        if (!report) throw new RequestError(404, 'REPORT_NOT_FOUND');
+        return json(res, 200, { text: report.filePath || report.fileName });
+      }
       case 'POST /api/parse-card': {
         if (typeof body.text !== 'string') throw new RequestError(400, 'INVALID_TEXT');
         const fields = parseRoutingCard(body.text, config.projects);

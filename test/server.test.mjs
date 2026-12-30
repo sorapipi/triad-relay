@@ -4,7 +4,7 @@ import http from 'node:http';
 import { once } from 'node:events';
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs/promises';
-import { promises } from 'node:fs';
+import nativeFs, { promises } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -150,6 +150,163 @@ async function stream(port) {
   }
   return { res, next, end: () => chunks.next() };
 }
+
+const projectDraft = {
+  id: 'beta', name: 'Beta', color: '#12AbCd', reportsDirMode: 'sibling', referenceProjectId: 'alpha',
+};
+const customDraft = {
+  id: 'custom', name: 'Custom', color: '#abcdef', reportsDirMode: 'custom', reportsDir: 'boxes/custom',
+};
+
+test('sibling project is atomically added, watched and routed without exposing configuration paths', async t => {
+  const { api, port, root, configPath, rawConfig } = await setup(t, undefined, false, false, true);
+  const dir = path.join(root, 'beta-reports-box');
+  rawConfig.projects[0].workspace = 'private-workspace';
+  rawConfig.extension = { enabled: false };
+  await fs.writeFile(configPath, '\uFEFF' + JSON.stringify(rawConfig, null, 2).replaceAll('\n', '\r\n'));
+  const before = await fs.stat(configPath);
+  const { next } = await stream(port);
+  await next('snapshot');
+  const draft = { ...projectDraft, name: ' Beta ', category: ' OpenSource ', threads: { codex: ' CI/CD ' } };
+  const result = await api(201, 'projects', 'POST', draft);
+  assert.deepEqual(result, { ok: true, project: {
+    id: 'beta', name: 'Beta', color: draft.color, defaultRelayMode: 'summary_path', inboxGroup: 'beta',
+    category: 'OpenSource', threads: { codex: 'CI/CD' }, watcherStatus: 'WATCHING',
+  } });
+  const board = await next('snapshot');
+  assert.deepEqual(board.projects.at(-1), result.project);
+  assert.deepEqual(await next('config:reloaded'), { projectCount: 2, warnings: [] });
+  assert.deepEqual(await fs.readdir(dir), []);
+  const saved = await fs.readFile(configPath, 'utf8');
+  assert.match(saved, /^\uFEFF\{\r\n/);
+  assert.notEqual((await fs.stat(configPath)).ino, before.ino);
+  const raw = JSON.parse(saved.slice(1));
+  const added = raw.projects.pop();
+  assert.deepEqual(raw, rawConfig);
+  assert.deepEqual(added, { id: 'beta', name: 'Beta', color: draft.color, category: 'OpenSource',
+    reportsDir: 'beta-reports-box', threads: { codex: 'CI/CD' }, defaultRelayMode: 'summary_path' });
+  await delay(450);
+  const { task } = await api(201, 'tasks', 'POST', { ...input, projectId: 'beta', dispatchImmediately: true });
+  await next('task:created');
+  await fs.writeFile(path.join(dir, fileName), 'Session: demo-run\r\n## Session Health\r\nGREEN\r\n');
+  const ready = await next('task:ready');
+  assert.equal(ready.task.id, task.id);
+  assert.equal(ready.task.status, 'READY_TO_RELAY');
+  await fs.writeFile(path.join(dir, 'other.md'), 'Session Health: OK');
+  const tray = await next('report:unmatched');
+  const state = await api(200, 'state');
+  for (const view of [result, board, ready, tray, await api(200, 'health'), state]) {
+    assert.doesNotMatch(JSON.stringify(view), /reportsDir|workspace|private-workspace|beta-reports-box|filePath|dirKey/);
+  }
+  assert.ok(state.tasks[0].relayPayload.includes(fileName));
+  assert.ok((await api(200, 'copy', 'POST', { taskId: task.id })).text.includes(path.join(dir, fileName)));
+  assert.equal((await api(200, 'copy', 'POST', { reportId: tray.report.id })).text, path.join(dir, 'other.md'));
+  assert.equal(await api(400, 'copy', 'POST', { path: 'other.md' }), 'INVALID_BODY');
+  assert.equal(await api(403, 'copy', 'POST', { taskId: task.id }, { Origin: 'http://evil.example' }), 'FORBIDDEN_ORIGIN');
+});
+
+test('sharing reuses one inbox handle and serialized project additions never replace another ID', async t => {
+  const { api, configPath, inbox, root } = await setup(t, undefined, false, false, true);
+  const watch = nativeFs.watch;
+  const watched = [];
+  nativeFs.watch = (dir, ...args) => {
+    watched.push(dir);
+    return watch(dir, ...args);
+  };
+  syncBuiltinESMExports();
+  try {
+    const shared = { ...projectDraft, reportsDirMode: 'share', defaultRelayMode: 'ack_only' };
+    const { project } = await api(201, 'projects', 'POST', shared);
+    assert.equal(project.inboxGroup, 'alpha');
+    assert.equal(project.watcherStatus, 'WATCHING');
+    assert.equal(project.defaultRelayMode, 'ack_only');
+    assert.deepEqual(watched, [inbox]);
+    assert.equal(await api(409, 'projects', 'POST', projectDraft), 'PROJECT_EXISTS');
+    await assert.rejects(fs.stat(path.join(root, 'beta-reports-box')), { code: 'ENOENT' });
+    await Promise.all(['one', 'two'].map(id => api(201, 'projects', 'POST', { ...shared, id })));
+    const rows = JSON.parse(await fs.readFile(configPath, 'utf8')).projects;
+    assert.deepEqual(rows.map(p => p.id).sort(), ['alpha', 'beta', 'one', 'two']);
+    assert.ok(rows.every(p => p.reportsDir === 'inbox'));
+    assert.equal(watched.length, 3);
+  } finally {
+    nativeFs.watch = watch;
+    syncBuiltinESMExports();
+  }
+});
+
+test('custom project supports existing, auto-created and deliberately missing inboxes', async t => {
+  const { api, root, configPath } = await setup(t, undefined, true, false, true);
+  const post = body => api(201, 'projects', 'POST', { ...customDraft, ...body });
+  const dir = path.join(root, 'boxes', 'custom');
+  assert.equal((await post({ reportsDir: dir, createDir: true })).project.watcherStatus, 'WATCHING');
+  assert.deepEqual(await fs.readdir(dir), []);
+  assert.equal(JSON.parse(await fs.readFile(configPath, 'utf8')).projects[1].reportsDir, 'boxes/custom');
+  const existing = await post({ id: 'existing', createDir: false, category: 'private-label' });
+  assert.equal(existing.project.inboxGroup, 'custom');
+  assert.ok(!('category' in existing.project));
+  assert.equal(JSON.parse(await fs.readFile(configPath, 'utf8')).projects.at(-1).category, 'private-label');
+  const missing = await post({ id: 'later', reportsDir: 'later', createDir: false });
+  assert.equal(missing.project.watcherStatus, 'MISSING_DIR');
+  await assert.rejects(fs.stat(path.join(root, 'later')), { code: 'ENOENT' });
+  assert.equal((await post({ id: 'auto', reportsDir: 'auto' })).project.watcherStatus, 'WATCHING');
+});
+
+test('project endpoint rejects invalid fields, untrusted writes and unsafe directories before creation', async t => {
+  const { api, root, configPath, rawConfig } = await setup(t, undefined, true, false, true);
+  const original = await fs.readFile(configPath, 'utf8');
+  const post = (status, body, headers) => api(status, 'projects', 'POST', body, headers);
+  assert.equal(await (await setup(t)).api(400, 'projects', 'POST', projectDraft), 'NO_CONFIG_FILE');
+  assert.equal(await post(409, { ...projectDraft, id: 'alpha' }), 'PROJECT_EXISTS');
+  for (const bad of [
+    { id: '../unsafe' }, { id: 'A' }, { id: 'a'.repeat(49) }, { id: ['abc'] }, { name: ' ' },
+    { name: 'a'.repeat(81) }, { name: 'bad\n' }, { name: 7 }, { color: '#fff' }, { color: ['#abc123'] },
+    { defaultRelayMode: 'unknown' }, { category: 'a'.repeat(33) }, { category: 'bad\t' }, { category: {} },
+    { reportsDirMode: 'unknown' }, { reportsDirMode: undefined },
+  ]) await post(400, { ...projectDraft, ...bad });
+  for (const key of ['workspace', 'server', 'stateFile', '__proto__', 'idOverride', 'reportsDir']) {
+    assert.equal(await post(400, { ...projectDraft, [key]: 'override' }), 'INVALID_BODY');
+  }
+  for (const threads of [null, [], 'bad', { unknown: 'x' }, { claude: [] }, { codex: '/bad' },
+    { codex: '  ~/bad' }, { orchestratorHub: 'x'.repeat(161) }, { antigravity: 'a\\b' }, { claude: 'x\n' }]) {
+    assert.equal(await post(400, { ...projectDraft, threads }), 'INVALID_THREAD');
+  }
+  for (const reportsDirMode of ['share', 'sibling']) {
+    assert.equal(await post(404, { ...projectDraft, reportsDirMode, referenceProjectId: 'unknown' }),
+      'REFERENCE_PROJECT_NOT_FOUND');
+  }
+  assert.equal(await post(403, projectDraft, { Origin: 'http://evil.example' }), 'FORBIDDEN_ORIGIN');
+  assert.equal(await post(403, projectDraft, { Host: 'evil.example' }), 'FORBIDDEN_HOST');
+  assert.equal(await post(403, projectDraft, { 'Sec-Fetch-Site': 'cross-site' }), 'FORBIDDEN_ORIGIN');
+  assert.equal(await post(415, projectDraft, { 'Content-Type': 'text/plain' }), 'UNSUPPORTED_MEDIA_TYPE');
+  assert.equal(await post(413, 'x'.repeat(256 * 1024 + 1)), 'PAYLOAD_TOO_LARGE');
+  await fs.writeFile(path.join(root, 'regular'), 'unchanged');
+  assert.equal(await post(400, { ...customDraft, reportsDir: 'regular' }), 'REPORTS_DIR_IS_FILE');
+  for (const reportsDir of ['', '  ', '\0', 'bad\n', '/', path.parse(root).root, '.', 'nested/..']) {
+    assert.equal(await post(400, { ...customDraft, reportsDir }), 'INVALID_REPORTS_DIR');
+  }
+  await post(400, { ...customDraft, createDir: 1 });
+  assert.equal(await fs.readFile(configPath, 'utf8'), original);
+  assert.equal((await api(200, 'health')).projects.length, 1);
+  await assert.rejects(fs.stat(path.join(root, 'beta-reports-box')), { code: 'ENOENT' });
+  await fs.writeFile(configPath, JSON.stringify({ ...rawConfig, stateFile: 'boxes/custom/state.json' }));
+  await post(400, customDraft);
+  await assert.rejects(fs.stat(path.join(root, 'boxes')), { code: 'ENOENT' });
+  await fs.writeFile(configPath, JSON.stringify({ ...rawConfig, stateFile: '../outside.json' }));
+  await post(400, { ...customDraft, reportsDir: '.' });
+});
+
+test('directory aliases cannot bypass project state-file checks', async t => {
+  const { api, root, configPath } = await setup(t, undefined, false, false, true);
+  const original = await fs.readFile(configPath, 'utf8');
+  const alias = path.join(root, 'alias');
+  await fs.symlink(root, alias, process.platform === 'win32' ? 'junction' : 'dir');
+  try {
+    assert.equal(await api(400, 'projects', 'POST', { ...customDraft, reportsDir: 'alias' }), 'INVALID_REPORTS_DIR');
+    assert.equal(await fs.readFile(configPath, 'utf8'), original);
+  } finally {
+    await fs.unlink(alias);
+  }
+});
 
 test('thread registration preserves the raw file, broadcasts once and serializes concurrent edits', async t => {
   const { api, port, configPath, root, rawConfig, watcher } = await setup(t, undefined, true, true, true);
@@ -301,7 +458,7 @@ test('live reload handles overwrites and repeated atomic replacements on one SSE
     assert.deepEqual(loaded.warnings, []);
     assert.equal(snapshot.tasks.find(task => task.id === active.id).status, 'RUNNING');
     assert.equal(snapshot.tasks.find(task => task.id === ready.id).status, 'READY_TO_RELAY');
-    assert.deepEqual(snapshot.unmatchedReports, before.unmatchedReports);
+    assert.deepEqual(snapshot.unmatchedReports, before.unmatchedReports.map(({ filePath, ...report }) => report));
     assert.equal(snapshot.projects.every(p => p.watcherStatus === 'WATCHING'), true);
     return snapshot;
   }
@@ -762,7 +919,7 @@ test('static UI contains no unsafe DOM sinks, executable attributes or external 
 });
 
 // Exercise the actual page listeners with an isolated document, clock and clipboard.
-async function page({ tasks = [], unmatchedReports = [] } = {}) {
+async function page({ tasks = [], unmatchedReports = [], addProject } = {}) {
   const controls = new Map();
   const timers = new Map();
   const get = name => {
@@ -776,6 +933,8 @@ async function page({ tasks = [], unmatchedReports = [] } = {}) {
         toggle(value, enabled) { if (enabled) this.add(value); else this.remove(value); },
       },
       scrollIntoView(options) { this.scroll = { ...options }; },
+      showModal() { this.open = true; },
+      close() { this.open = false; },
       addEventListener(type, fn) { this.listeners[type] = fn; },
       dispatchEvent(event) { return this.listeners[event.type]?.({ target: this, ...event, type: event.type }); },
       focus() { document.activeElement = this; },
@@ -798,6 +957,7 @@ async function page({ tasks = [], unmatchedReports = [] } = {}) {
     return states.flatMap(status => get('#' + status).options).find(node => node.dataset.taskId === task[1]);
   };
   get('#create').elements = { namedItem: get };
+  get('#project-form').reset = () => { get('#new-directory').value = ''; };
   const names = [...Object.keys(input), 'relayMode'];
   get('#create').reset = () => {
     get('#create').dispatchEvent({ type: 'reset' });
@@ -821,12 +981,14 @@ async function page({ tasks = [], unmatchedReports = [] } = {}) {
   const prompts = [];
   const answers = [];
   const edits = [];
+  const additions = [];
   const events = get('events');
+  events.readyState = 1;
   const requests = [];
   const source = await fs.readFile(new URL('../public/app.js', import.meta.url), 'utf8');
   runInNewContext(source, {
     queueMicrotask, CSS: { escape: value => String(value) },
-    document, navigator: { clipboard }, Event, EventSource: class { constructor() { return events; } },
+    document, navigator: { clipboard }, Event, EventSource: class { static OPEN = 1; constructor() { return events; } },
     FormData: class { constructor() { return names.map(name => [name, get(name).value]); } },
     confirm(message) { prompts.push(message); return answers.shift() ?? false; },
     setTimeout(fn, ms) { timers.set(ms, fn); return ms; }, clearTimeout(ms) { timers.delete(ms); },
@@ -842,7 +1004,15 @@ async function page({ tasks = [], unmatchedReports = [] } = {}) {
         edits.push(body);
         result = { ok: true, project: { ...project, threads: { ...project.threads, [body.agent]: body.thread } } };
       }
+      if (url === '/api/projects' && options.method === 'POST') {
+        additions.push(body);
+        const { id, name, color, defaultRelayMode, category, threads } = body;
+        const project = { id, name, color, defaultRelayMode, category, threads, watcherStatus: 'WATCHING', inboxGroup: id };
+        result = addProject ? addProject(project, additions.length) : { ok: true, project };
+        if (result.error) return { ok: false, json: async () => result };
+      }
       if (url === '/api/state') result = { projects, notifications: {}, tasks, unmatchedReports };
+      if (url === '/api/copy') result = { text: body.taskId ? 'summary with path' : 'box/other.md' };
       if (url === '/api/config/reload') result = { ok: true, projectCount: projects.length, warnings: [] };
       return { ok: true, json: async () => result };
     },
@@ -857,9 +1027,115 @@ async function page({ tasks = [], unmatchedReports = [] } = {}) {
   });
   const guard = get('#guard');
   const click = (parent, label) => parent.options.find(node => node.textContent === label).listeners.click();
-  return { get, timers, document, clipboard, events, requests, prompts, answers, copied, edits,
+  return { get, timers, document, clipboard, events, requests, prompts, answers, copied, edits, additions,
     projects, guard, change, submit, click };
 }
+
+test('missing-project dialog prefills the card, registers sessions and preserves the dispatch draft', async () => {
+  const { get, projects, guard, change, timers, click, additions, events, document } = await page();
+  projects[0].color = '#55E2BF';
+  projects[1].category = 'OpenSource';
+  const card = 'To: Claude Code / CI/CD\r\nProject: [OSS] Delta Team\r\nRelay To: Plan\r\nTitle: First run\r\n\r\nKeep this body';
+  change('#card', card);
+  await timers.get(280)();
+  assert.equal(guard['data-state'], 'PROJECT_MISSING');
+  await click(guard, '+ 添加项目');
+  assert.equal(get('#project-dialog').open, true);
+  document.dispatchEvent({ type: 'paste', clipboardData: { getData: () => 'unrelated' } });
+  assert.equal(get('#card').value, card);
+  assert.equal(get('#new-id').value, 'delta-team');
+  assert.equal(get('#new-name').value, '[OSS] Delta Team');
+  assert.equal(get('#new-prefix').value, 'OpenSource');
+  assert.equal(get('#new-reference').value, 'beta');
+  assert.match(get('#box-preview').textContent, /delta-team-reports-box/);
+  assert.notEqual(get('#new-color').value.toLowerCase(), '#55e2bf');
+  assert.equal(get('#new-threads').checked, true);
+  assert.match(get('#threads-preview').textContent, /Claude Code.*CI\/CD.*Plan/);
+  const send = () => get('#project-form').dispatchEvent({ type: 'submit', preventDefault() {} });
+  await Promise.all([send(), send()]);
+  assert.deepEqual(additions, [{
+    id: 'delta-team', name: '[OSS] Delta Team', category: 'OpenSource', color: get('#new-color').value,
+    reportsDirMode: 'sibling', referenceProjectId: 'beta', defaultRelayMode: 'summary_path',
+    threads: { claude: 'CI/CD', orchestratorHub: 'Plan' },
+  }]);
+  assert.equal(get('#project-dialog').open, false);
+  assert.equal(get('projectId').value, 'delta-team');
+  assert.equal(get('title').value, 'First run');
+  assert.equal(get('instructionText').value, 'Keep this body');
+  assert.equal(get('#card').value, card);
+  assert.equal(guard['data-state'], 'SESSION_OK');
+  assert.equal(get('targetThread').value, 'CI/CD');
+  assert.equal(get('relayTarget').value, 'Plan');
+  events.dispatchEvent({ type: 'config:reloaded', data: JSON.stringify({ projectCount: 4, warnings: [] }) });
+  assert.equal(get('#toast').textContent, '已添加项目「[OSS] Delta Team」并开始监听');
+});
+
+test('toolbar project dialog switches modes, supports retry, and handles a snapshot before the response', async () => {
+  const { get, projects, events, guard, change, click, additions } = await page({
+    addProject(project, attempt) {
+      if (attempt === 1) return { error: { code: 'PROJECT_EXISTS' } };
+      events.dispatchEvent({ type: 'snapshot', data: JSON.stringify({
+        projects: [...projects, project], notifications: {}, tasks: [], unmatchedReports: [],
+      }) });
+      return { ok: true, project };
+    },
+  });
+  const select = (name, value) => {
+    get(name).value = value;
+    get(name).dispatchEvent({ type: 'change' });
+  };
+  const bar = get('#projects');
+  assert.equal(bar.options.at(-1).textContent, '+ 新增项目');
+  await click(bar, '+ 新增项目');
+  assert.equal(get('#new-id').value, '');
+  assert.equal(get('#new-name').value, '');
+  assert.equal(get('#threads-row').hidden, true);
+  await get('#cancel-project').dispatchEvent({ type: 'click' });
+  assert.equal(get('#project-dialog').open, false);
+  assert.deepEqual(additions, []);
+  change('title', 'Existing title');
+  change('targetAgent', 'Codex');
+  change('targetThread', 'draft-thread');
+  await click(bar, '+ 新增项目');
+  change('#new-name', '测试团队');
+  assert.match(get('#new-id').value, /^[a-z0-9][a-z0-9_-]{0,47}$/);
+  change('#new-id', 'delta');
+  select('#new-prefix', 'PhD');
+  assert.equal(get('#new-name').value, '[PhD] 测试团队');
+  select('#new-prefix', '');
+  assert.equal(get('#new-name').value, '测试团队');
+  assert.equal(get('#new-id').value, 'delta');
+  select('#new-mode', 'share');
+  assert.equal(get('#custom-row').hidden, true);
+  assert.equal(get('#reference-row').hidden, false);
+  assert.match(get('#box-preview').textContent, /共用/);
+  get('#new-threads').checked = false;
+  const send = () => get('#project-form').dispatchEvent({ type: 'submit', preventDefault() {} });
+  await send();
+  assert.equal(get('#project-dialog').open, true);
+  assert.match(get('#project-error').textContent, /已存在/);
+  assert.equal(additions[0].reportsDirMode, 'share');
+  assert.equal(additions[0].referenceProjectId, 'alpha');
+  assert.ok(!('reportsDir' in additions[0]));
+  change('#new-id', 'delta-retry');
+  select('#new-mode', 'custom');
+  assert.equal(get('#reference-row').hidden, true);
+  assert.equal(get('#custom-row').hidden, false);
+  assert.equal(get('#new-mkdir').checked, true);
+  change('#new-directory', 'reports/delta');
+  get('#new-mkdir').checked = false;
+  select('#new-relay', 'ack_only');
+  await send();
+  assert.deepEqual(additions[1], {
+    id: 'delta-retry', name: '测试团队', color: get('#new-color').value, defaultRelayMode: 'ack_only',
+    reportsDirMode: 'custom', reportsDir: 'reports/delta', createDir: false,
+  });
+  assert.equal(get('projectId').options.filter(p => p.value === 'delta-retry').length, 1);
+  assert.equal(get('projectId').value, 'delta-retry');
+  assert.equal(get('title').value, 'Existing title');
+  assert.equal(get('targetThread').value, 'draft-thread');
+  assert.equal(guard['data-state'], 'SESSION_MISSING');
+});
 
 const duplicateBody = 'Review these sample changes';
 function priorTask(status, extra = {}) {
@@ -870,6 +1146,20 @@ function priorTask(status, extra = {}) {
     relayMode: 'summary_path', ...extra,
   };
 }
+
+test('copy actions request full text only on demand and copy before marking a handoff relayed', async () => {
+  const { get, click, copied, requests } = await page({
+    tasks: [priorTask('READY_TO_RELAY', { id: 'done', relayPayload: 'preview' })],
+    unmatchedReports: [{ id: 'sample', fileName: 'other.md', projectId: 'alpha' }],
+  });
+  assert.deepEqual(requests, [['/api/state', 'GET']]);
+  await click(get('#reports').options[0].options.at(-1), '复制路径');
+  await click(get('#READY_TO_RELAY').options[0].options.at(-1), '一键复制回传并标记已贴回');
+  assert.deepEqual(copied, ['box/other.md', 'summary with path']);
+  assert.deepEqual(requests.filter(([, method]) => method === 'POST'), [
+    ['/api/copy', 'POST'], ['/api/copy', 'POST'], ['/api/tasks/done/relay', 'POST'],
+  ]);
+});
 
 test('duplicate guard follows all four states in priority order, breaking ties by most recent update', async () => {
   const { get, change, projects, events } = await page();
@@ -1163,7 +1453,8 @@ test('live snapshots update project lists and defaults without clearing drafts o
   send('snapshot', snapshot);
   assert.equal(get('projectId').value, 'alpha');
   assert.deepEqual(get('projectId').options.map(p => p.value), ['', 'alpha', 'delta']);
-  assert.equal(get('#projects').options.length, 3);
+  assert.equal(get('#projects').options.filter(button => button['aria-pressed'] !== undefined).length, 3);
+  assert.equal(get('#projects').options.at(-1).textContent, '+ 新增项目');
   assert.equal(get('targetThread').value, 'CI/CD');
   send('config:reloaded', { projectCount: 2, warnings: ['重启提示'] });
   assert.match(get('#toast').textContent, /配置已热更新 · 2 个项目.*重启提示/);

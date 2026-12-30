@@ -39,8 +39,15 @@ const messages = {
   REPORT_NOT_FOUND: '报告已处理或已移除。',
   PAYLOAD_TOO_LARGE: '内容超过 256 KiB，请缩短后再试。',
   INVALID_THREAD: '会话名最多 160 个字符，请勿使用路径、反斜杠或控制字符。',
-  NO_CONFIG_FILE: '服务未绑定配置文件，无法登记会话。',
+  NO_CONFIG_FILE: '服务未绑定配置文件，无法保存项目设置。',
   PROJECT_NOT_FOUND: '配置中找不到该项目，请核对项目列表。',
+  PROJECT_EXISTS: '该项目 ID 已存在，请换一个 ID。',
+  INVALID_PROJECT_ID: '项目 ID 必须以小写字母或数字开头，最多 48 位。',
+  INVALID_PROJECT_NAME: '请填写有效的显示名称，最多 80 个字符。',
+  INVALID_COLOR: '请选择有效的主题颜色。',
+  INVALID_REPORTS_DIR: '请检查目录及创建权限，报告盒不能是根目录或包含状态文件。',
+  REPORTS_DIR_IS_FILE: '所选路径是文件，请改为目录。',
+  REFERENCE_PROJECT_NOT_FOUND: '参考项目不存在，请重新选择。',
 };
 
 async function api(path, method = 'GET', data) {
@@ -351,14 +358,16 @@ function renderGuard() {
   guard.replaceChildren();
   if (guard.hidden) return;
   guard.append(el('span', [directory, message].filter(Boolean).join(' ')));
-  function shortcut(label, run) {
-    const button = el('button', label);
+  function shortcut(label, run, style) {
+    const button = el('button', label, style);
     button.type = 'button';
     button.disabled = registering;
     button.addEventListener('click', run);
     guard.append(button);
   }
-  if (state === 'SESSION_MISSING' && thread) {
+  if (state === 'PROJECT_MISSING') {
+    shortcut('+ 添加项目', () => openProjectDialog(unmatchedProjectHint), 'primary');
+  } else if (state === 'SESSION_MISSING' && thread) {
     shortcut('已建好 · 登记此会话', () => registerThread(check));
   } else if (state === 'SESSION_MISMATCH') {
     shortcut('改用已登记会话', () => {
@@ -369,6 +378,169 @@ function renderGuard() {
     shortcut('更新登记为此会话', () => registerThread(check));
   }
 }
+
+const projectDialog = $('#project-dialog');
+const projectForm = $('#project-form');
+const prefixes = { OpenSource: '[OSS] ', PhD: '[PhD] ' };
+const prefixPattern = /^\[(OSS|PhD)\]\s*/i;
+const palette = ['#55e2bf', '#77adff', '#ffc470', '#c4a1ff', '#fa8da7', '#68d9f1', '#badb77', '#f99e64'];
+let customId = false;
+let threadDraft = {};
+let savingProject = false;
+let awaitingProjectCount;
+
+function categoryOf({ name, category }) {
+  const label = (prefixPattern.exec(name)?.[1] || category || '').toLowerCase();
+  if (label === 'oss' || label === 'opensource') return 'OpenSource';
+  return label === 'phd' ? 'PhD' : '';
+}
+
+function suggestReference() {
+  const category = $('#new-prefix').value;
+  const selected = field('projectId').value;
+  const peers = category ? model.projects.filter(p => categoryOf(p) === category) : model.projects;
+  const ref = peers.find(p => p.id === selected) || peers[0] || model.projects.find(p => p.id === selected);
+  $('#new-reference').value = (ref || model.projects[0]).id;
+}
+
+function suggestId() {
+  const name = $('#new-name').value.trim().replace(prefixPattern, '');
+  if (!name) return '';
+  const slug = name.normalize('NFKD').toLowerCase().replace(/\p{M}/gu, '')
+    .replace(/[^a-z0-9_-]+/g, '-').replace(/^[-_]+/, '').slice(0, 48).replace(/[-_]+$/, '') || 'project';
+  let id = slug;
+  for (let n = 2; model.projects.some(p => p.id === id); n++) {
+    const suffix = '-' + n;
+    id = slug.slice(0, 48 - suffix.length) + suffix;
+  }
+  return id;
+}
+
+function suggestColor() {
+  const used = new Set(model.projects.map(p => p.color?.toLowerCase()));
+  const free = palette.find(color => !used.has(color));
+  if (free) return free;
+  let value = 0x64c8df;
+  while (used.has('#' + value.toString(16).padStart(6, '0'))) value = (value + 0x9e3779) & 0xffffff;
+  return '#' + value.toString(16).padStart(6, '0');
+}
+
+function showBoxMode() {
+  const mode = $('#new-mode').value;
+  const custom = mode === 'custom';
+  $('#reference-row').hidden = custom;
+  $('#new-reference').required = !custom;
+  $('#custom-row').hidden = !custom;
+  $('#new-directory').required = custom;
+  $('#box-preview').hidden = custom;
+  $('#box-preview').textContent = mode === 'share' ? '与参考项目共用同一报告盒，每份报告只匹配一次。' :
+    `将在参考项目的报告盒旁新建 ${$('#new-id').value || '项目ID'}-reports-box`;
+}
+
+function updateName() {
+  const category = categoryOf({ name: $('#new-name').value.trim() });
+  if ($('#new-prefix').value !== category) {
+    $('#new-prefix').value = category;
+    suggestReference();
+  }
+  if (!customId) $('#new-id').value = suggestId();
+  showBoxMode();
+}
+
+function openProjectDialog(projectHint = '') {
+  if (!model || savingProject) return;
+  projectForm.reset();
+  customId = false;
+  $('#project-error').hidden = true;
+  $('#new-name').value = projectHint.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').trim().slice(0, 80);
+  $('#new-prefix').value = categoryOf({ name: $('#new-name').value });
+  $('#new-id').value = suggestId();
+  $('#new-color').value = suggestColor();
+  $('#new-mode').value = 'sibling';
+  $('#new-relay').value = (projectHint && field('relayMode').value) || 'summary_path';
+  $('#new-mkdir').checked = true;
+  $('#new-reference').replaceChildren(...model.projects.map(p => option(p.id, p.name)));
+  suggestReference();
+  showBoxMode();
+
+  // Do not offer defaults inherited from an unrelated, previously selected project.
+  threadDraft = {};
+  const key = normalizeAgentKey(field('targetAgent').value);
+  const target = field('targetThread').value.trim();
+  const relay = field('relayTarget').value.trim();
+  if (key && target && !autoFilled.has('targetThread')) threadDraft[key] = target;
+  if (relay && !autoFilled.has('relayTarget')) threadDraft.orchestratorHub = relay;
+  const entries = Object.entries(threadDraft);
+  $('#threads-row').hidden = !entries.length;
+  $('#new-threads').checked = !!entries.length;
+  $('#threads-preview').textContent = entries.map(([agent, label]) =>
+    `${agentNames[agent] || '回传目标'} · ${label}`).join('　/　');
+  projectDialog.showModal();
+}
+
+$('#new-name').addEventListener('input', updateName);
+$('#new-id').addEventListener('input', () => {
+  customId = !!$('#new-id').value;
+  showBoxMode();
+});
+$('#new-prefix').addEventListener('change', () => {
+  const name = $('#new-name');
+  name.value = (prefixes[$('#new-prefix').value] || '') + name.value.trim().replace(prefixPattern, '');
+  suggestReference();
+  updateName();
+});
+$('#new-mode').addEventListener('change', showBoxMode);
+$('#cancel-project').addEventListener('click', () => projectDialog.close());
+projectDialog.addEventListener('cancel', event => {
+  if (savingProject) event.preventDefault();
+});
+
+projectForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  if (savingProject) return;
+  const data = {
+    id: $('#new-id').value.trim(), name: $('#new-name').value.trim(), color: $('#new-color').value,
+    defaultRelayMode: $('#new-relay').value, reportsDirMode: $('#new-mode').value,
+  };
+  if ($('#new-prefix').value) data.category = $('#new-prefix').value;
+  if (data.reportsDirMode === 'custom') {
+    data.reportsDir = $('#new-directory').value.trim();
+    data.createDir = $('#new-mkdir').checked;
+  } else {
+    data.referenceProjectId = $('#new-reference').value;
+  }
+  if ($('#new-threads').checked) data.threads = threadDraft;
+  const errorBox = $('#project-error');
+  errorBox.hidden = true;
+  savingProject = true;
+  $('#save-project').disabled = $('#cancel-project').disabled = true;
+  try {
+    const { project } = await api('projects', 'POST', data);
+    // The event stream and the HTTP response can arrive in either order.
+    if (!model.projects.some(p => p.id === project.id)) {
+      ++revision;
+      model.projects.push(project);
+      if (events.readyState === EventSource.OPEN) awaitingProjectCount = model.projects.length;
+    }
+    unmatchedProjectHint = '';
+    renderProjects();
+    field('projectId').value = project.id;
+    field('relayMode').value = project.defaultRelayMode;
+    fillThreads();
+    renderDuplicateGuard();
+    hint('项目已登记，请核对目标会话后再派发。');
+    projectDialog.close();
+    const watching = project.watcherStatus === 'WATCHING';
+    toast(watching ? `已添加项目「${project.name}」并开始监听` :
+      `已添加项目「${project.name}」，请检查报告盒并重载配置（${project.watcherStatus}）`, !watching);
+  } catch (error) {
+    errorBox.textContent = error.message;
+    errorBox.hidden = false;
+  } finally {
+    savingProject = false;
+    $('#save-project').disabled = $('#cancel-project').disabled = false;
+  }
+});
 
 function resolveProjectHint(select) {
   if (!unmatchedProjectHint) return;
@@ -424,6 +596,10 @@ function renderProjects() {
     });
     bar.append(button);
   }
+  const add = el('button', '+ 新增项目', 'add-project');
+  add.type = 'button';
+  add.addEventListener('click', () => openProjectDialog());
+  bar.append(add);
   select.value = first ? model.projects[0].id : model.projects.some(p => p.id === selected) ? selected : '';
   resolveProjectHint(select);
   if (first) {
@@ -522,7 +698,7 @@ function renderTask(task) {
     const manual = task.relayMode === 'full_paste';
     card.append(el('pre', task.relayPayload, manual ? 'manual' : ''));
     add(manual ? '确认已手动贴回 · 标记闭环' : '一键复制回传并标记已贴回', async () => {
-      if (!manual) await copy(task.relayPayload);
+      if (!manual) await copy((await api('copy', 'POST', { taskId: task.id })).text);
       await post('relay');
     }, 'primary');
   } else {
@@ -560,7 +736,7 @@ function renderReport(report) {
     if (!select.value) throw new Error('请先选择运行中的任务。');
     await api('tasks/' + encodeURIComponent(select.value) + '/complete', 'POST', { reportId: report.id });
   }, 'primary');
-  action(actions, report.id, '复制路径', () => copy(report.filePath));
+  action(actions, report.id, '复制路径', async () => copy((await api('copy', 'POST', { reportId: report.id })).text));
   action(actions, report.id, '忽略', () => api('unmatched/' + encodeURIComponent(report.id) + '/dismiss', 'POST'));
   card.append(select, actions);
   return card;
@@ -661,6 +837,7 @@ function pasteCard(text) {
 }
 
 document.addEventListener('paste', event => {
+  if (projectDialog.open) return;
   const active = document.activeElement;
   if (active?.matches('input, textarea, select') || active?.isContentEditable) return;
   const text = event.clipboardData?.getData('text/plain');
@@ -774,7 +951,10 @@ events.addEventListener('snapshot', event => {
   applySnapshot(JSON.parse(event.data));
 });
 events.addEventListener('config:reloaded', event => {
-  reloadNotice(JSON.parse(event.data));
+  const result = JSON.parse(event.data);
+  const ownUpdate = result.projectCount === awaitingProjectCount;
+  awaitingProjectCount = undefined;
+  if (!ownUpdate || result.warnings.length) reloadNotice(result);
 });
 events.addEventListener('config:error', event => {
   toast(JSON.parse(event.data).message, true);

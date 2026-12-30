@@ -38,6 +38,13 @@ const nonempty = value => typeof value === 'string' && value.trim() && !value.in
 
 export const fileNameKey = name => process.platform === 'win32' ? name.toLowerCase() : name;
 export const normalizeDirKey = dir => fileNameKey(path.resolve(dir));
+export const validProjectId = id => typeof id === 'string' && /^[a-z0-9][a-z0-9_-]{0,47}$/.test(id);
+export const validProjectColor = color => typeof color === 'string' && /^#[0-9a-f]{6}$/i.test(color);
+
+export function containsFile(dir, file) {
+  const relative = path.relative(dir, file);
+  return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
+}
 
 // All consumers use configuration order to pick the public ID of a shared inbox.
 export function groupInboxes(projects) {
@@ -108,16 +115,14 @@ export function validateConfig(rawConfig, baseDir = process.cwd()) {
     check(isObject(project), key);
     const { id, color, reportsDir, defaultRelayMode } = project;
     if (project.name !== undefined) check(nonempty(project.name), key + '.name');
-    check(typeof id === 'string' && /^[a-z0-9][a-z0-9_-]{0,47}$/.test(id) && !ids.has(id), key + '.id');
+    check(validProjectId(id) && !ids.has(id), key + '.id');
     ids.add(id);
-    check(typeof color === 'string' && /^#[0-9a-f]{6}$/i.test(color), key + '.color');
+    check(validProjectColor(color), key + '.color');
     check(VALID_RELAY_MODES.includes(defaultRelayMode), key + '.defaultRelayMode');
     check(nonempty(reportsDir), key + '.reportsDir');
     const dir = path.resolve(baseDir, reportsDir);
     // State writes (including temporary files and backups) must stay outside the inbox.
-    const relative = path.relative(dir, config.stateFile);
-    check(path.isAbsolute(relative) || relative.startsWith('..' + path.sep) || relative === '..',
-      'stateFile inside reportsDir');
+    check(!containsFile(dir, config.stateFile), 'stateFile inside reportsDir');
     const result = { ...project, name: project.name ?? id, reportsDir: dir };
     if (Object.hasOwn(project, 'threads')) {
       const { threads } = project;

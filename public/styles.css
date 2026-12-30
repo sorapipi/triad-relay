@@ -67,6 +67,8 @@ h1 { font: 700 23px/1.2 "Segoe UI", system-ui, sans-serif; letter-spacing: -.8px
 nav { padding: 22px 0; flex-wrap: wrap }
 nav button { border-radius: 24px; padding: 7px 14px; background: var(--surface); color: #cbd6e6; flex-wrap: wrap }
 nav button[aria-pressed="true"] { background: #12302e; border-color: #337c6c; color: var(--mint) }
+nav .add-project { background: transparent; color: var(--mint); border-style: dashed; border-color: #387569 }
+nav .add-project:hover { background: #12302e }
 .status { font: 10px var(--mono); color: var(--amber); letter-spacing: .3px }
 .status.ok, .GREEN { color: var(--mint) }
 .dot { background: var(--project-color, var(--muted)); margin: 0 1px; width: 9px; height: 9px }
@@ -109,6 +111,26 @@ label :is(input, select, textarea) { color: var(--text); font-weight: 400 }
   color: var(--red); background: #361e28;
 }
 #guard[data-state="SESSION_OK"] { color: var(--mint); background: #11302e }
+#guard .primary { color: #062e29 }
+#project-dialog {
+  width: min(510px, 94vw); max-height: 92vh; padding: 0; color: var(--text); background: var(--surface);
+  border: 1px solid #37465d; border-radius: 16px; box-shadow: 0 22px 90px #0009;
+}
+#project-dialog::backdrop { background: #040812bd; backdrop-filter: blur(3px) }
+#project-heading svg { color: var(--mint) }
+#project-form { grid-template-columns: minmax(100px, .85fr) minmax(0, 2fr); gap: 13px }
+#project-form label { min-width: 0 }
+.project-identity { display: grid; grid-template-columns: minmax(0, 1fr) 86px; gap: 13px }
+#new-id { font-family: var(--mono) }
+#new-color { padding: 3px 6px; cursor: pointer }
+#project-form .check { display: flex; align-items: center; cursor: pointer; gap: 9px }
+.check input { width: 16px; height: 16px; accent-color: var(--mint); flex: none }
+#custom-row, #threads-row { display: grid; gap: 8px }
+#threads-row { border: 1px solid #294640; background: #112625; border-radius: 9px; padding: 12px }
+#project-form p { overflow-wrap: anywhere; font-size: 13px }
+#box-preview, #threads-preview { color: var(--muted) }
+#box-preview { margin-top: -6px }
+#project-form .form-actions { border-top: 1px solid var(--line); padding-top: 14px; margin-top: 3px }
 #hint { color: var(--muted); font-size: 12px; margin-right: auto }
 #hint.warning, .warning, .YELLOW, .tray h2 { color: var(--amber) }
 .board { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 18px; margin: 22px 0 18px }
