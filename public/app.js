@@ -5,6 +5,7 @@ const states = ['QUEUED', 'RUNNING', 'READY_TO_RELAY', 'RELAYED'];
 const labels = ['待派发', '运行中', '未贴回', '已贴回'];
 const pending = new Set();
 const partials = new Map();
+const autoFilled = new Set();
 let model;
 let filter = '';
 let toastTimer;
@@ -113,6 +114,24 @@ $('#test').addEventListener('click', async () => {
   }
 });
 
+function reloadNotice({ projectCount, warnings }) {
+  toast([`配置已热更新 · ${projectCount} 个项目`, ...warnings].join('。'));
+}
+
+$('#reload').addEventListener('click', async () => {
+  const button = $('#reload');
+  button.disabled = true;
+  try {
+    const result = await api('config/reload', 'POST');
+    if (events.readyState !== EventSource.OPEN) await refresh();
+    reloadNotice(result);
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+});
+
 function color(node, project) {
   if (/^#[0-9a-f]{6}$/i.test(project?.color)) {
     node.style.setProperty('--project-color', project.color);
@@ -123,6 +142,25 @@ function option(value, text) {
   const item = el('option', text);
   item.value = value;
   return item;
+}
+
+function inboxGroup(id) {
+  return model.projects.find(p => p.id === id)?.inboxGroup ?? id;
+}
+
+function fillThreads(automaticOnly = false) {
+  const threads = model?.projects.find(p => p.id === field('projectId').value)?.threads;
+  const agent = field('targetAgent').value.trim().toLowerCase();
+  const defaults = {
+    targetThread: ['codex', 'claude', 'antigravity'].includes(agent) ? threads?.[agent] : '',
+    relayTarget: threads?.antigravity || threads?.orchestratorHub,
+  };
+  for (const [name, value] of Object.entries(defaults)) {
+    const input = field(name);
+    if (!autoFilled.has(name) && (automaticOnly || input.value.trim())) continue;
+    input.value = value || '';
+    autoFilled.add(name);
+  }
 }
 
 function renderProjects() {
@@ -163,13 +201,17 @@ function renderProjects() {
       if (id && !$('#card').value && !field('title').value) {
         select.value = id;
         field('relayMode').value = project.defaultRelayMode;
+        fillThreads();
       }
       render();
     });
     bar.append(button);
   }
-  select.value = first ? model.projects[0].id : selected;
-  if (first) field('relayMode').value = model.projects[0].defaultRelayMode;
+  select.value = first ? model.projects[0].id : model.projects.some(p => p.id === selected) ? selected : '';
+  if (first) {
+    field('relayMode').value = model.projects[0].defaultRelayMode;
+    fillThreads();
+  }
 }
 
 function when(date) {
@@ -238,7 +280,7 @@ function renderTask(task) {
     add('删除', remove, 'danger');
   } else if (task.status === 'RUNNING') {
     card.append(el('p', '已派发 · ' + when(task.dispatchedAt), 'meta'));
-    if (partials.has(task.projectId)) {
+    if ([...partials.values()].some(item => item.ids.includes(task.projectId))) {
       card.append(el('p', '✍️ 检测到报告写入中，等待 Session Health 完整落盘…', 'warning'));
     }
     add('复制指令', () => copy(task.instructionText));
@@ -271,15 +313,18 @@ function renderTask(task) {
 function renderReport(report) {
   const card = el('article');
   const project = model.projects.find(p => p.id === report.projectId);
+  const group = inboxGroup(report.projectId);
+  const shared = model.projects.filter(p => inboxGroup(p.id) === group).length > 1;
   color(card, project);
-  card.append(el('h3', project?.name || report.projectId));
+  card.append(el('h3', shared ? '共享报告盒 · ' + project.name : project?.name || report.projectId));
   reportDetails(card, report);
   const select = el('select');
   select.setAttribute('aria-label', '选择需要绑定的运行中任务');
-  select.append(option('', '选择同项目运行中任务'));
+  select.append(option('', shared ? '选择同组运行中任务' : '选择同项目运行中任务'));
   for (const task of model.tasks) {
-    if (task.projectId === report.projectId && task.status === 'RUNNING') {
-      select.append(option(task.id, task.title));
+    if (inboxGroup(task.projectId) === group && task.status === 'RUNNING') {
+      const name = model.projects.find(p => p.id === task.projectId)?.name || task.projectId;
+      select.append(option(task.id, shared ? `[${name}] ${task.title}` : task.title));
     }
   }
   const actions = el('div', undefined, 'actions');
@@ -305,10 +350,23 @@ function render() {
     lane.parentElement.querySelector('.count').textContent = tasks.length;
     lane.replaceChildren(...tasks.map(renderTask));
   }
-  const reports = model.unmatchedReports.filter(visible);
+  const reports = model.unmatchedReports.filter(r => !filter || inboxGroup(r.projectId) === inboxGroup(filter));
   $('#tray').hidden = !reports.length;
   $('#tray .count').textContent = reports.length;
   $('#reports').replaceChildren(...reports.map(renderReport));
+}
+
+function applySnapshot(snapshot) {
+  const previous = model;
+  model = snapshot;
+  if (filter && !model.projects.some(p => p.id === filter)) filter = '';
+  if (previous && (previous.notifications.enabled !== model.notifications.enabled ||
+      previous.notifications.browserAudio !== model.notifications.browserAudio)) {
+    setSound(model.notifications.enabled && model.notifications.browserAudio);
+  }
+  render();
+  // Refresh only defaults. Typed fields, the routing card and its body are drafts.
+  if (previous && field('projectId').value) fillThreads(true);
 }
 
 async function refresh() {
@@ -316,8 +374,7 @@ async function refresh() {
   try {
     const snapshot = await api('state');
     if (ticket !== revision) return;
-    model = snapshot;
-    render();
+    applySnapshot(snapshot);
   } catch (error) {
     if (ticket === revision) toast('看板刷新失败，请检查本地服务。', true);
   }
@@ -339,15 +396,53 @@ function hint(text, warning = false) {
 field('projectId').addEventListener('change', event => {
   const project = model.projects.find(p => p.id === event.target.value);
   if (project) field('relayMode').value = project.defaultRelayMode;
+  fillThreads();
+});
+field('targetAgent').addEventListener('input', () => fillThreads());
+for (const name of ['targetThread', 'relayTarget']) {
+  field(name).addEventListener('input', () => autoFilled.delete(name));
+}
+
+function focusCard() {
+  const card = $('#card');
+  card.closest('details').open = true;
+  card.focus();
+  return card;
+}
+
+function pasteCard(text) {
+  const card = focusCard();
+  card.value = text;
+  card.dispatchEvent(new Event('input'));
+  toast('已粘贴路由卡并开始解析');
+}
+
+document.addEventListener('paste', event => {
+  const active = document.activeElement;
+  if (active?.matches('input, textarea, select') || active?.isContentEditable) return;
+  const text = event.clipboardData?.getData('text/plain');
+  if (!text?.trim()) return;
+  event.preventDefault();
+  pasteCard(text);
 });
 
 $('#paste').addEventListener('click', async () => {
+  const ticket = generation;
+  let timer;
   try {
-    $('#card').value = await navigator.clipboard.readText();
-    $('#card').dispatchEvent(new Event('input'));
+    const text = await Promise.race([
+      navigator.clipboard.readText(),
+      new Promise((_, reject) => { timer = setTimeout(reject, 500); }),
+    ]);
+    if (ticket !== generation) return;
+    if (!text.trim()) throw new Error('Empty clipboard');
+    pasteCard(text);
   } catch {
-    $('#card').focus();
-    toast('请在路由卡输入框中直接粘贴。');
+    if (ticket !== generation) return;
+    focusCard().select();
+    toast('独立窗口限制网页读剪贴板，已聚焦输入框，请直接按 Ctrl+V');
+  } finally {
+    clearTimeout(timer);
   }
 });
 
@@ -363,10 +458,12 @@ $('#card').addEventListener('input', () => {
     try {
       const { fields, warnings } = await api('parse-card', 'POST', { text });
       if (ticket !== generation) return;
+      autoFilled.clear();
       for (const [name, value] of Object.entries(fields)) {
         const input = field(name);
         if (input) input.value = value;
       }
+      fillThreads();
       hint(warnings.join(' ') || '路由卡已解析，请核对后建单。', !!warnings.length);
     } catch (error) {
       if (ticket === generation) hint(error.message, true);
@@ -391,8 +488,10 @@ form.addEventListener('submit', async event => {
     await api('tasks', 'POST', { ...data, dispatchImmediately });
     filter = filter && data.projectId !== filter ? data.projectId : filter;
     form.reset();
+    autoFilled.clear();
     field('projectId').value = data.projectId;
     field('relayMode').value = data.relayMode;
+    fillThreads();
     hint('支持中英文路由卡，也可直接填写任务信息');
     toast(dispatchImmediately ? '指令已复制，任务已标为运行中。' : '任务已加入待派发。');
     await refresh();
@@ -415,25 +514,33 @@ events.addEventListener('error', () => {
 });
 events.addEventListener('snapshot', event => {
   ++revision;
-  model = JSON.parse(event.data);
-  render();
+  applySnapshot(JSON.parse(event.data));
+});
+events.addEventListener('config:reloaded', event => {
+  reloadNotice(JSON.parse(event.data));
+});
+events.addEventListener('config:error', event => {
+  toast(JSON.parse(event.data).message, true);
 });
 events.addEventListener('report:partial', event => {
-  const { projectId } = JSON.parse(event.data);
-  clearTimeout(partials.get(projectId));
-  partials.set(projectId, setTimeout(() => {
-    partials.delete(projectId);
+  const { projectId, groupProjectIds = [projectId], fileName } = JSON.parse(event.data);
+  const key = groupProjectIds[0] + '::' + fileName;
+  clearTimeout(partials.get(key)?.timer);
+  const timer = setTimeout(() => {
+    partials.delete(key);
     render();
-  }, 60000));
+  }, 60000);
+  partials.set(key, { timer, ids: groupProjectIds });
   render();
 });
 for (const name of ['task:created', 'task:updated', 'task:ready', 'task:relayed', 'task:deleted',
   'report:unmatched', 'report:unmatched_dismissed', 'watcher:status', 'watcher:error']) {
   events.addEventListener(name, event => {
-    const { projectId, error } = JSON.parse(event.data);
-    if (name === 'task:ready' || name === 'report:unmatched') {
-      clearTimeout(partials.get(projectId));
-      partials.delete(projectId);
+    const { projectId, groupProjectIds, report, error } = JSON.parse(event.data);
+    if ((name === 'task:ready' || name === 'report:unmatched') && report) {
+      const key = (groupProjectIds?.[0] || report.groupProjectIds?.[0] || projectId) + '::' + report.fileName;
+      clearTimeout(partials.get(key)?.timer);
+      partials.delete(key);
     }
     if (name === 'task:ready') chime();
     if (name === 'watcher:error') toast('监听异常 · ' + error, true);

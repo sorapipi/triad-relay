@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { ConfigError, DEFAULT_CONFIG, loadConfig, validateConfig } from '../src/config.mjs';
+import { ConfigError, DEFAULT_CONFIG, loadConfig, normalizeDirKey, validateConfig } from '../src/config.mjs';
 import {
   globToRegExp, matchFilenamePattern, parseReportFilename, inspectReportCompleteness,
   parseReport, parseRoutingCard, buildRelayPayload,
@@ -53,6 +53,26 @@ test('configuration rejects invalid host, port, paths, projects and watcher sett
   }
   invalid({ watcher: { ignoredPatterns: [null] } });
   invalid({ watcher: { scanExistingOnStart: 1 } });
+});
+
+test('directory keys resolve aliases and follow platform case conventions', () => {
+  assert.equal(normalizeDirKey('alpha/../box'), normalizeDirKey('./box/'));
+  assert.equal(normalizeDirKey('Box') === normalizeDirKey('box'), process.platform === 'win32');
+});
+
+test('optional threads accept only safe display labels and reject malformed metadata', () => {
+  const read = threads => validateConfig({ projects: [{ ...project, threads }] }).projects[0].threads;
+  assert.equal(validateConfig(config).projects[0].threads, undefined);
+  const valid = { codex: 'example-dev', claude: 'review', antigravity: 'plan', orchestratorHub: 'A / B' };
+  assert.deepEqual(read({ ...valid, reportsDir: 'hidden', workspace: 'hidden', constructor: 'hidden' }), valid);
+  const compact = { codex: 'CI/CD', claude: '9.7/9.8', antigravity: 'review/plan', orchestratorHub: '../folder' };
+  assert.deepEqual(read(compact), compact);
+  for (const value of ['box\\file', '/box', '~/private', 'Z:/box', 'd:/demo', 'line\nbreak', 'a\tb', 'a\x7fb']) {
+    assert.deepEqual(read({ codex: value }), {});
+  }
+  for (const bad of [null, [], 1, 'demo', { codex: {} }, { claude: 4 }, { 'a\0b': 'x' }, { codex: 'x\0y' }]) {
+    assert.throws(() => read(bad), ConfigError);
+  }
 });
 
 test('notification flags default independently and accept only boolean overrides', () => {
@@ -139,7 +159,7 @@ test('legacy status normalization and unknown Markdown fallback', async () => {
 });
 
 test('routing card preserves Markdown and distinguishes field decoration from wildcards', async () => {
-  const lf = await fixture('routing-card.txt');
+  const lf = (await fixture('routing-card.txt')).replace(/\r\n/g, '\n');
   for (const text of [lf, lf.replace(/\r?\n/g, '\r\n')]) {
     assert.deepEqual(parseRoutingCard(text, [project]), {
       targetAgent: 'Runner', targetThread: 'demo-run', projectId: project.id, expectedPattern: '*_runner_*.md',

@@ -2,6 +2,7 @@ import { watch, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { setMaxListeners } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
+import { fileNameKey, groupInboxes } from './config.mjs';
 import { globToRegExp, inspectReportCompleteness, matchFilenamePattern, parseReport } from './parser.mjs';
 
 const MAX_BYTES = 512 * 1024;
@@ -14,8 +15,8 @@ function bestMatch(tasks, report) {
   for (const task of tasks) {
     const match = matchFilenamePattern(report.fileName, task.expectedPattern);
     if (!match.matched) continue;
-    const affinity = same(task.targetThread, report.session) || same(task.targetAgent, report.agent);
-    const score = match.score + (affinity ? 10 : 0);
+    const affinity = same(task.targetThread, report.session) ? 15 : same(task.targetAgent, report.agent) ? 10 : 0;
+    const score = match.score + affinity;
     if (score > high || (score === high && task.dispatchedAt < best.dispatchedAt)) {
       high = score;
       best = task;
@@ -54,9 +55,13 @@ async function readReport(filePath, fileName, stat, tailBytes, projectId) {
   }
 }
 
-export function createReportWatcher({ config, stateStore, onEvent = () => {} }) {
+function prepare(config) {
   const options = config.watcher;
-  const ignored = options.ignoredPatterns.map(globToRegExp);
+  return { groups: groupInboxes(config.projects).groups, options, ignored: options.ignoredPatterns.map(globToRegExp) };
+}
+
+export function createReportWatcher({ config, stateStore, onEvent = () => {} }) {
+  let { groups, options, ignored } = prepare(config);
   const statuses = new Map();
   const handles = new Set();
   const jobs = new Set();
@@ -69,17 +74,19 @@ export function createReportWatcher({ config, stateStore, onEvent = () => {} }) 
     if (!controller.signal.aborted) onEvent(type, data);
   }
 
-  function status(project, watcherStatus, error) {
-    const info = { projectId: project.id, reportsDir: project.reportsDir, watcherStatus };
-    if (error) info.error = error.code || error.message;
-    statuses.set(project.id, info);
-    emit('watcher:status', { ...info });
+  function status(group, watcherStatus, error) {
+    for (const { id, reportsDir } of group.projects) {
+      const info = { projectId: id, reportsDir, watcherStatus };
+      if (error) info.error = error.code || 'WATCH_FAILED';
+      statuses.set(id, info);
+    }
+    for (const id of group.groupProjectIds) emit('watcher:status', { ...statuses.get(id) });
   }
 
-  function track(work, project, fileName) {
+  function track(work, group, fileName) {
     const job = work.catch(error => {
       if (error.name === 'AbortError' || (fileName && error.code === 'ENOENT')) return;
-      emit('watcher:error', { projectId: project.id, fileName, error: error.code || error.message });
+      emit('watcher:error', { projectId: group.primaryId, fileName, error: error.code || 'WATCH_FAILED' });
     }).finally(() => jobs.delete(job));
     jobs.add(job);
     return job;
@@ -98,31 +105,32 @@ export function createReportWatcher({ config, stateStore, onEvent = () => {} }) 
   }
 
   async function route(file, report, startup) {
+    const { groupProjectIds } = file.group;
     const { projectId, fileName, size, mtimeMs } = report;
-    const candidates = stateStore.getRunningTasksForProject(projectId)
-      .filter(task => task.status === 'RUNNING' && task.projectId === projectId &&
-        mtimeMs >= Date.parse(task.dispatchedAt) - 5000);
+    const candidates = stateStore.getBoardState().tasks.filter(t => groupProjectIds.includes(t.projectId) &&
+      t.status === 'RUNNING' && mtimeMs >= Date.parse(t.dispatchedAt) - 5000);
     const task = bestMatch(candidates, report);
-    const seen = { projectId, fileName, size, mtimeMs, isComplete: true };
+    const seen = { projectId, fileName, size, mtimeMs, isComplete: true, dirKey: file.group.dirKey };
     // A writer can touch an already bound report again, including after a restart.
-    const bound = stateStore.getSnapshot().tasks.some(t =>
-      t.projectId === projectId && t.report?.fileName === fileName);
+    const bound = stateStore.isReportBound(report);
     if (bound || (startup && !task)) {
       await stateStore.recordSeenFile(file.key, seen);
     } else if (task) {
-      const ready = await stateStore.completeTask(task.id, { report, source: 'watcher' });
+      const ready = await stateStore.completeTask(task.id, {
+        report: { ...report, projectId: task.projectId }, source: 'watcher',
+      });
       await stateStore.recordSeenFile(file.key, seen);
-      emit('task:ready', { projectId, task: ready, report });
+      emit('task:ready', { projectId: task.projectId, groupProjectIds, task: ready, report: ready.report });
     } else {
+      const unmatched = await stateStore.addUnmatchedReport({ ...report, groupProjectIds });
       await stateStore.recordSeenFile(file.key, seen);
-      const unmatched = await stateStore.addUnmatchedReport(report);
-      emit('report:unmatched', { projectId, report: unmatched });
+      emit('report:unmatched', { projectId, groupProjectIds, report: unmatched });
     }
   }
 
   async function inspect(file, startup, signal) {
-    const { project, fileName, key } = file;
-    const filePath = path.join(project.reportsDir, fileName);
+    const { group, fileName, key } = file;
+    const filePath = path.join(group.reportsDir, fileName);
     const stat = () => retry(() => fs.stat(filePath), signal);
     const first = await stat();
     if (!first.isFile()) return;
@@ -131,14 +139,21 @@ export function createReportWatcher({ config, stateStore, onEvent = () => {} }) 
     signal.throwIfAborted();
     if (!second.isFile()) return;
     if (!second.size || !unchanged(first, second)) return 'partial';
-    const seen = stateStore.getSeenFile(key);
-    if (seen?.isComplete && unchanged(seen, second)) return;
+    const seen = stateStore.findSeenFile(group, fileName, second);
+    if (seen) {
+      if (seen.projectId !== group.primaryId) {
+        await stateStore.recordSeenFile(key, {
+          ...seen.info, projectId: group.primaryId, fileName, dirKey: group.dirKey,
+        });
+      }
+      return;
+    }
     if (second.size > MAX_BYTES) {
-      emit('watcher:error', { projectId: project.id, fileName, error: 'REPORT_TOO_LARGE' });
+      emit('watcher:error', { projectId: group.primaryId, fileName, error: 'REPORT_TOO_LARGE' });
       return;
     }
     const report = await retry(() =>
-      readReport(filePath, fileName, second, options.tailBytes, project.id), signal);
+      readReport(filePath, fileName, second, options.tailBytes, group.primaryId), signal);
     if (!report || !unchanged(second, await stat())) return 'partial';
     // Different files can finish their checks together. Select against the latest task state.
     const next = routing.then(() => {
@@ -160,7 +175,9 @@ export function createReportWatcher({ config, stateStore, onEvent = () => {} }) 
         if (result !== 'partial' || signal.aborted) return;
         if (!file.deadline) {
           file.deadline = Date.now() + options.partialMaxWaitMs;
-          emit('report:partial', { projectId: file.project.id, fileName: file.fileName });
+          emit('report:partial', {
+            projectId: file.group.primaryId, groupProjectIds: file.group.groupProjectIds, fileName: file.fileName,
+          });
         }
         if (!signal.aborted && Date.now() + options.partialPollIntervalMs + options.quiescenceMs <= file.deadline) {
           schedule(file, options.partialPollIntervalMs);
@@ -172,89 +189,112 @@ export function createReportWatcher({ config, stateStore, onEvent = () => {} }) 
           file.dirty = false;
           schedule(file, options.debounceMs);
         } else if (!file.timer) {
-          files.delete(file.key);
+          files.delete(fileNameKey(file.key));
         }
       });
-      track(work, file.project, file.fileName);
+      track(work, file.group, file.fileName);
     }, wait);
   }
 
-  function enqueue(project, fileName, startup) {
+  function enqueue(group, fileName, startup) {
     if (controller.signal.aborted || !/\.md$/i.test(fileName) ||
         path.basename(fileName) !== fileName || ignored.some(re => re.test(fileName))) return;
-    const key = `${project.id}::${fileName}`;
-    let file = files.get(key);
+    const key = `${group.primaryId}::${fileName}`;
+    let file = files.get(fileNameKey(key));
     if (!file) {
-      file = { project, fileName, key, startup };
-      files.set(key, file);
+      file = { group, fileName, key, startup };
+      files.set(fileNameKey(key), file);
     }
     if (!startup) file.startup = false;
     if (file.busy) file.dirty = true;
     else schedule(file, options.debounceMs);
   }
 
-  async function scan(project, startup) {
-    const names = await retry(() => fs.readdir(project.reportsDir), controller.signal);
-    for (const name of names) enqueue(project, name, startup);
+  async function scan(group, startup) {
+    const names = await retry(() => fs.readdir(group.reportsDir), controller.signal);
+    for (const name of names) enqueue(group, name, startup);
   }
 
-  function rescan(project) {
-    if (scans.has(project.id)) return;
-    scans.set(project.id, setTimeout(() => {
-      scans.delete(project.id);
-      track(scan(project, false), project);
+  function rescan(group) {
+    if (scans.has(group.dirKey)) return;
+    scans.set(group.dirKey, setTimeout(() => {
+      scans.delete(group.dirKey);
+      track(scan(group, false), group);
     }, options.debounceMs));
   }
 
-  async function startProject(project) {
+  async function startGroup(group) {
     const { signal } = controller;
     try {
-      const dir = await retry(() => fs.stat(project.reportsDir), signal);
+      const dir = await retry(() => fs.stat(group.reportsDir), signal);
       if (signal.aborted) return;
-      if (!dir.isDirectory()) return status(project, 'MISSING_DIR');
-      const handle = await retry(() => watch(project.reportsDir,
+      if (!dir.isDirectory()) return status(group, 'MISSING_DIR');
+      const handle = await retry(() => watch(group.reportsDir,
         { persistent: true, recursive: false }, (_event, name) => {
           if (signal.aborted) return;
-          if (name == null) rescan(project);
-          else enqueue(project, name, false);
+          if (name == null) rescan(group);
+          else enqueue(group, name, false);
         }), signal);
       if (signal.aborted) return handle.close();
       handles.add(handle);
       handle.on('error', error => {
         handle.close();
         handles.delete(handle);
-        if (!signal.aborted) status(project, 'ERROR', error);
+        if (!signal.aborted) status(group, 'ERROR', error);
       });
-      status(project, 'WATCHING');
-      if (options.scanExistingOnStart) await scan(project, true);
+      status(group, 'WATCHING');
+      if (options.scanExistingOnStart) await scan(group, true);
     } catch (error) {
       if (!signal.aborted) {
-        status(project, ['ENOENT', 'ENOTDIR'].includes(error.code) ? 'MISSING_DIR' : 'ERROR', error);
+        status(group, ['ENOENT', 'ENOTDIR'].includes(error.code) ? 'MISSING_DIR' : 'ERROR', error);
+      }
+    }
+  }
+
+  async function start() {
+    if (controller) return;
+    statuses.clear();
+    controller = new AbortController();
+    setMaxListeners(0, controller.signal);
+    await Promise.all(groups.map(group => track(startGroup(group), group)));
+  }
+
+  async function stop() {
+    if (!controller) return;
+    controller.abort();
+    for (const handle of handles) handle.close();
+    for (const file of files.values()) clearTimeout(file.timer);
+    for (const timer of scans.values()) clearTimeout(timer);
+    handles.clear();
+    files.clear();
+    scans.clear();
+    await Promise.allSettled([...jobs]);
+    controller = undefined;
+  }
+
+  async function reload(nextConfig) {
+    const prepared = prepare(nextConfig);
+    const pending = [...files.values()];
+    await stop();
+    try {
+      // Let pending state writes finish before publishing the new inbox mappings.
+      await stateStore.setProjects(nextConfig.projects);
+      ({ groups, options, ignored } = prepared);
+    } finally {
+      // On persistence failure the previous mappings and options are still active.
+      await start();
+      const retained = new Map(groups.map(group => [group.dirKey, group]));
+      for (const file of pending) {
+        const group = retained.get(file.group.dirKey);
+        if (group && statuses.get(group.primaryId)?.watcherStatus === 'WATCHING') {
+          enqueue(group, file.fileName, file.startup);
+        }
       }
     }
   }
 
   return {
-    async start() {
-      if (controller) return;
-      controller = new AbortController();
-      setMaxListeners(0, controller.signal);
-      await Promise.all(config.projects.map(project => track(startProject(project), project)));
-    },
-
-    async stop() {
-      if (!controller) return;
-      controller.abort();
-      for (const handle of handles) handle.close();
-      for (const file of files.values()) clearTimeout(file.timer);
-      for (const timer of scans.values()) clearTimeout(timer);
-      handles.clear();
-      files.clear();
-      scans.clear();
-      await Promise.allSettled([...jobs]);
-      controller = undefined;
-    },
-
+    start, stop, reload,
     getStatuses: () => structuredClone([...statuses.values()]),
   };
 }

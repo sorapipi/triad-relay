@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Triad Relay</title>
+  <defs>
+    <linearGradient id="r0" gradientUnits="userSpaceOnUse" x1="11" y1="34" x2="34" y2="48">
+      <stop stop-color="#c58aff"/><stop offset="1" stop-color="#865aff"/>
+    </linearGradient>
+    <linearGradient id="r1" gradientUnits="userSpaceOnUse" x1="40.77" y1="55.19" x2="41.39" y2="28.27">
+      <stop stop-color="#718aff"/><stop offset="1" stop-color="#35d5ff"/>
+    </linearGradient>
+    <linearGradient id="r2" gradientUnits="userSpaceOnUse" x1="44.23" y1="18.81" x2="20.61" y2="31.73">
+      <stop stop-color="#28c6ff"/><stop offset="1" stop-color="#66ffe0"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="#10152b"/>
+  <path fill="url(#r0)" d="M16.4,31 8.3,45.1 12.3,52 30.5,52 36,46.5 30.5,41 23.34,41 25.9,36.5 18.4,38.5Z"/>
+  <path fill="url(#r1)" d="M35.47,52.01 51.73,51.97 55.71,45.06 46.61,29.3 39.09,27.29 37.08,34.8 40.66,41 35.48,41.03 40.97,46.53Z"/>
+  <path fill="url(#r2)" d="M44.13,24.99 35.97,10.93 27.99,10.94 18.89,26.7 20.91,34.21 28.42,32.2 32,26 34.62,30.47 36.63,22.97Z"/>
+</svg>

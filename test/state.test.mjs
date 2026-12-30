@@ -14,11 +14,11 @@ const report = { projectId: 'alpha', fileName: 'demo.md', verdict: 'APPROVED', s
 const running = { ...input, dispatchImmediately: true };
 const error = code => ({ name: 'StateError', code, message: code });
 
-async function setup(t) {
+async function setup(t, configured = projects) {
   const root = await fs.mkdtemp(path.join(fixtures, 'state-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const stateFile = path.join(root, 'state.json');
-  const store = createStateStore({ stateFile, projects });
+  const store = createStateStore({ stateFile, projects: configured });
   await store.load();
   return { store, root, stateFile };
 }
@@ -95,6 +95,85 @@ test('binding consumes unmatched report, is unique per project, and is released 
   assert.equal(store.getTask(a.id), null);
   await store.completeTask(b.id, { report });
   await assert.rejects(store.dispatchTask(a.id), error('TASK_NOT_FOUND'));
+});
+
+const shared = [
+  { ...projects[0], reportsDir: './box' },
+  { ...projects[1], reportsDir: 'demo/../box' },
+  { ...projects[0], id: 'gamma', reportsDir: 'other' },
+];
+
+test('shared tray deduplicates and consumes across siblings, never across different inboxes', async t => {
+  const { store } = await setup(t, shared);
+  const a = await store.createTask(running);
+  const b = await store.createTask({ ...running, projectId: 'beta' });
+  const c = await store.createTask({ ...running, projectId: 'gamma' });
+  const first = await store.addUnmatchedReport({ ...report, projectId: 'beta' });
+  const second = await store.addUnmatchedReport(report);
+  assert.equal(first.projectId, 'alpha');
+  assert.equal(first.id, second.id);
+  assert.deepEqual(second.groupProjectIds, ['alpha', 'beta']);
+  assert.equal(store.getSnapshot().unmatchedReports.length, 1);
+  await assert.rejects(store.completeTask(c.id, { report: second }), error('INVALID_REPORT'));
+  const ready = await store.completeTask(b.id, { report: second });
+  assert.equal(ready.report.projectId, 'beta');
+  assert.deepEqual(store.getSnapshot().unmatchedReports, []);
+  await store.relayTask(b.id);
+  const alias = process.platform === 'win32' ? 'DEMO.MD' : report.fileName;
+  await assert.rejects(store.completeTask(a.id, { report: { ...report, fileName: alias } }), error('REPORT_ALREADY_BOUND'));
+  await store.completeTask(c.id, { report: { ...report, projectId: 'gamma' } });
+  await store.deleteTask(b.id);
+  await store.completeTask(a.id, { report });
+});
+
+test('opening an older store merges sibling tray copies and removes bound duplicates', async t => {
+  const { store, stateFile } = await setup(t);
+  const task = await store.createTask(running);
+  await store.completeTask(task.id, { report });
+  await store.addUnmatchedReport({ ...report, projectId: 'beta' });
+  await store.addUnmatchedReport({ ...report, fileName: 'extra.md' });
+  const newest = await store.addUnmatchedReport({ ...report, projectId: 'beta', fileName: 'extra.md' });
+  const upgraded = createStateStore({ stateFile, projects: shared });
+  const { unmatchedReports } = await upgraded.load();
+  assert.equal(unmatchedReports.length, 1);
+  assert.equal(unmatchedReports[0].id, newest.id);
+  assert.equal(unmatchedReports[0].projectId, 'alpha');
+});
+
+test('setProjects serializes with writes, refreshes ready payloads and preserves removed projects and history', async t => {
+  const { store, stateFile } = await setup(t, shared);
+  const ready = await store.createTask(running);
+  const removed = await store.createTask({ ...running, projectId: 'beta' });
+  const active = await store.createTask(running);
+  const history = await store.createTask(running);
+  await store.completeTask(history.id);
+  await store.relayTask(history.id);
+  await store.addUnmatchedReport({ ...report, fileName: 'unbound.md' });
+  await store.recordSeenFile('alpha::demo.md', { isComplete: true, size: 120, mtimeMs: 123 });
+  const before = store.getSnapshot();
+  const updated = [{ ...shared[0], name: 'New Alpha' }, { ...shared[2], reportsDir: './box' }];
+  const [completed] = await Promise.all([
+    store.completeTask(ready.id, { report }),
+    store.setProjects(updated),
+  ]);
+  const snapshot = store.getSnapshot();
+  assert.equal(snapshot.tasks.length, 4);
+  assert.deepEqual(snapshot.unmatchedReports, before.unmatchedReports);
+  assert.deepEqual(snapshot.seenFiles, before.seenFiles);
+  assert.deepEqual(store.getTask(removed.id), removed);
+  assert.deepEqual(store.getTask(active.id), active);
+  assert.deepEqual(store.getTask(history.id), before.tasks[3]);
+  const after = store.getTask(ready.id);
+  assert.match(after.relayPayload, /^\[New Alpha\]/);
+  assert.deepEqual({ ...after, relayPayload: completed.relayPayload }, completed);
+  assert.deepEqual(JSON.parse(await fs.readFile(stateFile, 'utf8')), snapshot);
+  await assert.rejects(store.createTask({ ...running, projectId: 'beta' }), error('UNKNOWN_PROJECT'));
+  const gamma = await store.createTask({ ...running, projectId: 'gamma' });
+  await store.completeTask(gamma.id, { report: snapshot.unmatchedReports[0] });
+  assert.deepEqual(store.getSnapshot().unmatchedReports, []);
+  await store.setProjects(shared);
+  await store.completeTask(removed.id);
+  assert.equal(store.getTask(removed.id).status, 'READY_TO_RELAY');
 });
 
 test('manual paste tasks can finish without files', async t => {

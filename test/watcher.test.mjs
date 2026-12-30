@@ -23,11 +23,16 @@ async function until(predicate, label) {
   }
 }
 
-async function setup(t, overrides = {}) {
+async function setup(t, overrides = {}, shared = false) {
   const root = await fsp.mkdtemp(path.join(fixtures, 'watch-'));
+  const dirs = { alpha: 'alpha', beta: 'beta', absent: 'absent' };
+  if (shared) {
+    dirs.beta = process.platform === 'win32' ? './ALPHA' : './alpha';
+    dirs.missing = 'absent';
+  }
   const config = validateConfig({
-    projects: ['alpha', 'beta', 'absent'].map(id => ({
-      id, name: id, color: '#abcdef', defaultRelayMode: 'summary_path', reportsDir: id,
+    projects: Object.entries(dirs).map(([id, reportsDir]) => ({
+      id, name: id, color: '#abcdef', defaultRelayMode: 'summary_path', reportsDir,
     })),
     watcher: {
       debounceMs: 25, quiescenceMs: 25, partialPollIntervalMs: 70, partialMaxWaitMs: 1000,
@@ -47,7 +52,7 @@ async function setup(t, overrides = {}) {
   await fsp.mkdir(path.join(root, 'beta'));
   await store.load();
   return {
-    watcher, store, events,
+    config, watcher, store, events,
     count: type => events.filter(e => e.type === type).length,
     file: (fileName, projectId = 'alpha') => path.join(root, projectId, fileName),
     task: (pattern = name, extra = {}) => store.createTask({
@@ -59,12 +64,14 @@ async function setup(t, overrides = {}) {
 // Replace only the event source. Keep real Windows stat, reads and atomic state writes.
 async function controlledStart(watcher) {
   const callbacks = new Map();
+  const handles = [];
   const original = fs.watch;
   let closed = 0;
   fs.watch = (dir, options, callback) => {
     assert.deepEqual(options, { persistent: true, recursive: false });
     callbacks.set(path.basename(dir), callback);
     const handle = new EventEmitter();
+    handles.push(handle);
     handle.close = () => { ++closed; };
     return handle;
   };
@@ -77,9 +84,114 @@ async function controlledStart(watcher) {
   }
   return {
     notify: fileName => callbacks.get('alpha')('change', fileName),
+    handles,
     closed: () => closed,
   };
 }
+
+test('one shared handle, per-project statuses and one partial poll leading to one tray event', async t => {
+  const { watcher, file, events, count, store } = await setup(t, {}, true);
+  const source = await controlledStart(watcher);
+  assert.equal(source.handles.length, 1);
+  const statuses = () => Object.fromEntries(watcher.getStatuses().map(s => [s.projectId, s.watcherStatus]));
+  assert.deepEqual(statuses(), {
+    alpha: 'WATCHING', beta: 'WATCHING', absent: 'MISSING_DIR', missing: 'MISSING_DIR',
+  });
+  assert.equal(count('watcher:status'), 4);
+  await fsp.writeFile(file(name), partial);
+  for (let i = 0; i < 5; i++) source.notify(null);
+  await until(() => count('report:partial'), 'shared partial');
+  await fsp.appendFile(file(name), ' GREEN\r\n');
+  await until(() => count('report:unmatched'), 'shared tray');
+  for (const type of ['report:partial', 'report:unmatched']) {
+    assert.equal(count(type), 1);
+    assert.deepEqual(events.find(e => e.type === type).groupProjectIds, ['alpha', 'beta']);
+  }
+  const snapshot = store.getSnapshot();
+  assert.equal(snapshot.unmatchedReports.length, 1);
+  assert.equal(snapshot.unmatchedReports[0].projectId, 'alpha');
+  assert.deepEqual(snapshot.unmatchedReports[0].groupProjectIds, ['alpha', 'beta']);
+  assert.deepEqual(Object.keys(snapshot.seenFiles), ['alpha::' + name]);
+  source.handles[0].emit('error', Object.assign(new Error('failed'), { code: 'EIO' }));
+  assert.equal(statuses().alpha, 'ERROR');
+  assert.equal(statuses().beta, 'ERROR');
+  assert.equal(count('watcher:status'), 6);
+  await watcher.stop();
+  assert.equal(source.closed(), 1);
+});
+
+test('real shared inbox ranks exact, session, agent and FIFO across all siblings without tray copies', async t => {
+  const { watcher, file, store, task, count, events } = await setup(t, {}, true);
+  const beta = { projectId: 'beta' };
+  const oldest = await task('*.md', beta);
+  await task('*.md');
+  const agent = await task('*.md', { targetAgent: 'Runner' });
+  const session = await task('*.md', { ...beta, targetThread: 'DEMO-RUN' });
+  const exact = await task(name, beta);
+  await watcher.start();
+  for (const [i, winner] of [exact, session, agent, oldest].entries()) {
+    const filename = name.replace('_01_', '_0' + (i + 1) + '_');
+    await fsp.writeFile(file(filename), text.replace(/\r?\n/g, i % 2 ? '\n' : '\r\n'));
+    await until(() => count('task:ready') === i + 1, filename);
+    const ready = events.filter(e => e.type === 'task:ready')[i];
+    assert.equal(ready.task.id, winner.id);
+    assert.equal(ready.projectId, winner.projectId);
+    assert.equal(ready.report.projectId, winner.projectId);
+    assert.deepEqual(ready.groupProjectIds, ['alpha', 'beta']);
+    assert.ok(store.getSeenFile('alpha::' + filename).isComplete);
+    assert.equal(store.getSeenFile('beta::' + filename), null);
+  }
+  const alias = process.platform === 'win32' ? name.toUpperCase() : name;
+  const size = store.getSeenFile('alpha::' + name).size;
+  await fsp.appendFile(file(alias), '\n');
+  await until(() => store.getSeenFile('alpha::' + name).size === size + 1, 'bound version');
+  assert.equal(count('task:ready'), 4);
+  assert.equal(count('report:unmatched'), 0);
+  assert.equal(count('watcher:error'), 0);
+  assert.deepEqual(store.getSnapshot().unmatchedReports, []);
+});
+
+test('reload keeps seen files and tray bindings with the inbox when the primary leaves', async t => {
+  const { config, watcher, store, file, task, count } = await setup(t, {}, true);
+  await watcher.start();
+  await fsp.writeFile(file(name), text);
+  await until(() => count('report:unmatched') === 1, 'initial unmatched file');
+  const pending = await task(name, { projectId: 'beta' });
+  const original = store.getSnapshot().unmatchedReports[0];
+  const [alpha, beta] = config.projects;
+  const moved = { ...config, projects: [beta, { ...alpha, reportsDir: path.dirname(file(name, 'beta')) }] };
+  await watcher.reload(moved);
+  await until(() => store.getSeenFile('beta::' + name), 'new primary recognized old file');
+  assert.equal(count('report:unmatched'), 1);
+  assert.equal(count('task:ready'), 0);
+  assert.equal(store.getTask(pending.id).status, 'RUNNING');
+  assert.deepEqual(store.getSnapshot().unmatchedReports, [original]);
+  assert.equal(store.getBoardState().unmatchedReports[0].projectId, 'beta');
+  const other = await task(name);
+  await assert.rejects(store.completeTask(other.id, { report: original }), { code: 'INVALID_REPORT' });
+  await store.completeTask(pending.id, { report: original });
+  await fsp.writeFile(file(name, 'beta'), text);
+  await until(() => count('task:ready') === 1, 'new file in moved inbox');
+  assert.equal(store.getTask(other.id).status, 'READY_TO_RELAY');
+  assert.equal(store.getSnapshot().unmatchedReports.length, 0);
+});
+
+test('startup recognizes legacy sibling seen metadata and routes only new matching files', async t => {
+  const { watcher, file, store, task, count } = await setup(t, {}, true);
+  const pending = await task(name);
+  const offline = await task('offline.md', { projectId: 'beta' });
+  await fsp.writeFile(file(name), text);
+  await fsp.writeFile(file('offline.md'), text);
+  const { size, mtimeMs } = await fsp.stat(file(name));
+  await store.recordSeenFile('beta::' + name, { size, mtimeMs, isComplete: true });
+  await watcher.start();
+  await until(() => count('task:ready') && store.getSeenFile('alpha::' + name), 'legacy seen and recovery');
+  await watcher.stop();
+  assert.equal(store.getTask(pending.id).status, 'RUNNING');
+  assert.equal(store.getTask(offline.id).status, 'READY_TO_RELAY');
+  assert.equal(count('task:ready'), 1);
+  assert.equal(count('report:unmatched'), 0);
+});
 
 test('real watch handles duplicate events and missing directories without touching reports', async t => {
   const { file, watcher, store, task, events, count } = await setup(t);

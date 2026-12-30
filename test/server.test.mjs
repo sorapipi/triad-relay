@@ -6,13 +6,16 @@ import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
+import { setTimeout as delay } from 'node:timers/promises';
 import { validateConfig } from '../src/config.mjs';
 import { createStateStore } from '../src/state.mjs';
 import { createReportWatcher } from '../src/watcher.mjs';
 import { createRelayServer } from '../src/server.mjs';
+import { createNotifier } from '../src/notify.mjs';
 
 const fixtures = fileURLToPath(new URL('./fixtures/', import.meta.url));
-const csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+const csp = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; manifest-src 'self'; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 const input = {
   projectId: 'alpha', title: 'Check', targetAgent: 'Runner', targetThread: 'demo-run',
   relayTarget: 'Planner', expectedPattern: '*_runner_*.md', instructionText: 'Check example',
@@ -40,7 +43,10 @@ function request(port, route, method = 'GET', body, headers = {}, chunked = fals
     }, res => {
       const parts = [];
       res.on('data', part => parts.push(part));
-      res.on('end', () => resolve({ res, text: Buffer.concat(parts).toString('utf8') }));
+      res.on('end', () => {
+        const bytes = Buffer.concat(parts);
+        resolve({ res, bytes, get text() { return bytes.toString('utf8'); } });
+      });
       res.on('error', reject);
     });
     req.on('error', reject);
@@ -52,23 +58,34 @@ function request(port, route, method = 'GET', body, headers = {}, chunked = fals
   });
 }
 
-async function setup(t, notifier, enabled = true) {
+async function setup(t, notifier, enabled = true, shared = false, hot = false) {
   const root = await fs.mkdtemp(path.join(fixtures, 'server-'));
-  const config = validateConfig({
+  const alpha = {
+    id: 'alpha', name: 'Alpha', color: '#aabbcc', reportsDir: 'inbox', defaultRelayMode: 'summary_path',
+  };
+  const projects = [alpha];
+  if (shared) {
+    projects.push({
+      ...alpha, id: 'beta', name: 'Beta', reportsDir: './inbox', workspace: 'hidden-folder',
+      threads: { codex: 'demo-run', orchestratorHub: 'demo-hub', reportsDir: 'hidden-folder' },
+    }, { ...alpha, id: 'gamma', reportsDir: 'other' });
+  }
+  const rawConfig = {
     server: { port: 0 }, notifications: { enabled },
     watcher: { debounceMs: 20, quiescenceMs: 20, partialPollIntervalMs: 50 },
-    projects: [{
-      id: 'alpha', name: 'Alpha', color: '#aabbcc', reportsDir: 'inbox', defaultRelayMode: 'summary_path',
-    }],
-  }, root);
+    projects,
+  };
+  const config = validateConfig(rawConfig, root);
+  const configPath = hot ? path.join(root, 'config.json') : undefined;
+  if (hot) await fs.writeFile(configPath, JSON.stringify(rawConfig));
   const stateStore = createStateStore(config);
   const watcher = createReportWatcher({
     config, stateStore, onEvent: (event, data) => server.broadcast(event, data),
   });
-  const server = createRelayServer({ config, stateStore, watcher, notifier, version: 'test' });
+  const server = createRelayServer({ config, configPath, stateStore, watcher, notifier, version: 'test' });
   t.after(async () => {
-    await watcher.stop();
     await server.stop();
+    await watcher.stop();
     await fs.rm(root, { recursive: true, force: true });
   });
   const inbox = config.projects[0].reportsDir;
@@ -93,7 +110,12 @@ async function setup(t, notifier, enabled = true) {
     }
     return data;
   }
-  return { api, stateStore, server, watcher, config, inbox, port, url };
+  return { api, stateStore, server, watcher, config, inbox, port, url, root, rawConfig, configPath };
+}
+
+async function atomicSave(file, data) {
+  await fs.writeFile(file + '.tmp', JSON.stringify(data));
+  await fs.rename(file + '.tmp', file);
 }
 
 async function stream(port) {
@@ -125,6 +147,178 @@ async function stream(port) {
   }
   return { res, next, end: () => chunks.next() };
 }
+
+test('live reload handles overwrites and repeated atomic replacements on one SSE connection', async t => {
+  const calls = [];
+  const notifier = createNotifier({}, {
+    platform: 'win32',
+    execFileImpl(file, args, options, done) {
+      calls.push([options.env.TRIAD_NOTIFY_TITLE, options.env.TRIAD_NOTIFY_SOUND]);
+      done(null);
+    },
+  });
+  const { api, stateStore, configPath, rawConfig, root, port, inbox } = await setup(t, notifier, true, false, true);
+  const active = await stateStore.createTask({ ...input, dispatchImmediately: true });
+  const ready = await stateStore.createTask({ ...input, dispatchImmediately: true });
+  await stateStore.completeTask(ready.id, { report: { projectId: 'alpha', fileName: 'done.md' } });
+  await fs.writeFile(path.join(inbox, 'unrelated.md'), 'Session Health: OK');
+  const deadline = Date.now() + 3000;
+  while (!stateStore.getSeenFile('alpha::unrelated.md')) {
+    assert.ok(Date.now() < deadline);
+    await delay(10);
+  }
+  const before = stateStore.getSnapshot();
+  const { next } = await stream(port);
+  const other = await stream(port);
+  await next('snapshot');
+  await other.next('snapshot');
+
+  async function saved(write) {
+    const start = Date.now();
+    await write();
+    const snapshot = await next('snapshot');
+    const loaded = await next('config:reloaded');
+    const elapsed = Date.now() - start;
+    t.diagnostic(`${loaded.projectCount} projects in ${elapsed} ms`);
+    assert.ok(elapsed < 1000, 'reload must reach the board within one second');
+    assert.equal(loaded.projectCount, rawConfig.projects.length);
+    assert.deepEqual(loaded.warnings, []);
+    assert.equal(snapshot.tasks.find(task => task.id === active.id).status, 'RUNNING');
+    assert.equal(snapshot.tasks.find(task => task.id === ready.id).status, 'READY_TO_RELAY');
+    assert.deepEqual(snapshot.unmatchedReports, before.unmatchedReports);
+    assert.equal(snapshot.projects.every(p => p.watcherStatus === 'WATCHING'), true);
+    return snapshot;
+  }
+
+  const [alpha] = rawConfig.projects;
+  const second = { ...alpha, id: 'beta', name: 'Beta', reportsDir: 'two', threads: { codex: 'CI/CD' } };
+  rawConfig.projects.push(second);
+  alpha.name = 'Updated';
+  rawConfig.notifications.sound = false;
+  await fs.mkdir(path.join(root, 'two'));
+  const two = await saved(() => fs.writeFile(configPath, JSON.stringify(rawConfig)));
+  assert.equal(two.projects[1].threads.codex, 'CI/CD');
+  assert.match(two.tasks.find(task => task.id === ready.id).relayPayload, /^\[Updated\]/);
+  assert.equal((await other.next('snapshot')).projects.length, 2);
+  assert.equal((await other.next('config:reloaded')).projectCount, 2);
+  other.res.destroy();
+  const beta = await stateStore.createTask({ ...input, projectId: 'beta', dispatchImmediately: true });
+  await fs.writeFile(path.join(root, 'two', fileName), 'Session: demo-run\r\n## Session Health\r\nGREEN\r\n');
+  assert.equal((await next('task:ready')).task.id, beta.id);
+  assert.deepEqual(calls, [['[Beta] 报告已就绪 · 请贴回', '0']]);
+
+  rawConfig.projects.push({ ...second, id: 'gamma', name: 'Gamma', reportsDir: 'three' });
+  rawConfig.notifications.enabled = false;
+  rawConfig.watcher.ignoredPatterns = ['ignore-*.md'];
+  await fs.mkdir(path.join(root, 'three'));
+  const three = await saved(() => atomicSave(configPath, rawConfig));
+  assert.equal(three.notifications.enabled, false);
+  const gamma = await stateStore.createTask({ ...input, projectId: 'gamma', dispatchImmediately: true });
+  await fs.writeFile(path.join(root, 'three', 'ignore-me.md'), 'Session Health: OK');
+  await fs.writeFile(path.join(root, 'three', fileName), '## Session Health\nGREEN');
+  assert.equal((await next('task:ready')).task.id, gamma.id);
+  assert.equal(calls.length, 1);
+  assert.equal(stateStore.getSeenFile('gamma::ignore-me.md'), null);
+
+  second.threads.codex = '9.7/9.8';
+  second.reportsDir = 'moved';
+  await fs.mkdir(path.join(root, 'moved'));
+  const moved = await saved(() => atomicSave(configPath, rawConfig));
+  assert.equal(moved.projects[1].threads.codex, '9.7/9.8');
+  await fs.writeFile(path.join(root, 'two', 'old-box.md'), 'Session Health: OK');
+  await fs.writeFile(path.join(root, 'moved', 'new-box.md'), 'Session Health: OK');
+  assert.equal((await next('report:unmatched')).report.fileName, 'new-box.md');
+  await delay(110);
+  assert.equal(stateStore.getSeenFile('beta::old-box.md'), null);
+  assert.equal((await api(200, 'state')).unmatchedReports.length, 2);
+  assert.equal(calls.length, 1);
+});
+
+test('malformed JSON and invalid fields keep the old watcher alive and recover automatically', async t => {
+  const { api, port, inbox, rawConfig, configPath, stateStore } = await setup(t, undefined, true, false, true);
+  const task = await stateStore.createTask({ ...input, dispatchImmediately: true });
+  const { next } = await stream(port);
+  await next('snapshot');
+  await fs.writeFile(configPath, '{"private-example-should-not-leak":');
+  const error = await next('config:error');
+  assert.match(error.message, /JSON/);
+  assert.doesNotMatch(error.message, /private-example|config\.json|[\\/]/);
+  assert.equal((await api(200, 'health')).projects.length, 1);
+  await fs.writeFile(path.join(inbox, fileName), '## Session Health\nGREEN');
+  assert.equal((await next('task:ready')).task.id, task.id);
+  await atomicSave(configPath, { ...rawConfig, notifications: { enabled: 'private-example' } });
+  const invalid = await next('config:error');
+  assert.match(invalid.message, /notifications\.enabled/);
+  assert.doesNotMatch(invalid.message, /private-example/);
+  rawConfig.projects[0].name = 'Restored';
+  await atomicSave(configPath, rawConfig);
+  const recovered = await next('snapshot');
+  assert.equal(recovered.projects[0].name, 'Restored');
+  assert.equal(recovered.tasks[0].status, 'READY_TO_RELAY');
+  await next('config:reloaded');
+});
+
+test('manual reload enforces request checks, fixes runtime boundaries and serializes reloads', async t => {
+  const { api, port, rawConfig, configPath, stateStore, config, root, watcher } = await setup(t, undefined, true, false, true);
+  const route = 'config/reload';
+  for (const [headers, code] of [
+    [{ Origin: 'http://evil.example' }, 'FORBIDDEN_ORIGIN'],
+    [{ 'Sec-Fetch-Site': 'cross-site' }, 'FORBIDDEN_ORIGIN'],
+    [{ Host: 'evil.example:4173' }, 'FORBIDDEN_HOST'],
+  ]) assert.equal(await api(403, route, 'POST', {}, headers), code);
+  const { next } = await stream(port);
+  await next('snapshot');
+  await fs.writeFile(configPath, '{');
+  assert.equal(await api(400, route, 'POST'), 'CONFIG_RELOAD_FAILED');
+  await next('config:error');
+  rawConfig.server.port = 5101;
+  rawConfig.stateFile = 'elsewhere/state.json';
+  rawConfig.projects[0].name = 'Live';
+  await fs.writeFile(configPath, JSON.stringify(rawConfig));
+  const original = watcher.reload;
+  let running = 0;
+  let maxRunning = 0;
+  watcher.reload = async nextConfig => {
+    maxRunning = Math.max(maxRunning, ++running);
+    await delay(20);
+    try { await original(nextConfig); } finally { --running; }
+  };
+  const results = await Promise.all([api(200, route, 'POST'), api(200, route, 'POST')]);
+  assert.equal(maxRunning, 1);
+  for (const result of results) {
+    assert.deepEqual(result, {
+      ok: true, projectCount: 1, warnings: ['端口或状态文件路径变更需重启生效，其余项目与通知配置已热更新'],
+    });
+    assert.equal((await next('snapshot')).projects[0].name, 'Live');
+    assert.deepEqual((await next('config:reloaded')).warnings, result.warnings);
+  }
+  assert.equal((await api(200, 'health')).port, port);
+  const task = await stateStore.createTask(input);
+  assert.equal(JSON.parse(await fs.readFile(config.stateFile, 'utf8')).tasks[0].id, task.id);
+  await assert.rejects(fs.stat(path.join(root, 'elsewhere')), { code: 'ENOENT' });
+  // The edited state path is outside this inbox, but the active state path is inside it.
+  rawConfig.stateFile = '../unused-state.json';
+  rawConfig.projects[0].reportsDir = '.';
+  await atomicSave(configPath, rawConfig);
+  assert.equal(await api(400, route, 'POST'), 'CONFIG_RELOAD_FAILED');
+  assert.match((await next('config:error')).message, /stateFile/);
+  assert.equal((await api(200, 'health')).projects[0].name, 'Live');
+});
+
+test('stopping during debounce cancels pending work and releases the parent directory watcher', async t => {
+  const { server, watcher, configPath, rawConfig } = await setup(t, undefined, true, false, true);
+  let calls = 0;
+  watcher.reload = async () => { ++calls; };
+  await fs.writeFile(configPath + '.unrelated', '{}');
+  await delay(430);
+  assert.equal(calls, 0);
+  await atomicSave(configPath, rawConfig);
+  await delay(60);
+  await server.stop();
+  await atomicSave(configPath, rawConfig);
+  await delay(430);
+  assert.equal(calls, 0);
+});
 
 test('REST lifecycle, display-only state, SSE changes, safety gates and notification hook', async t => {
   let tests = 0;
@@ -191,6 +385,37 @@ test('REST lifecycle, display-only state, SSE changes, safety gates and notifica
   assert.deepEqual(await api(200, 'notifications/test', 'POST'), { ok: true, number: 1 });
 });
 
+test('health, state and SSE expose safe inbox identifiers, and tray binding respects those groups', async t => {
+  const { api, port, config, inbox } = await setup(t, undefined, true, true);
+  config.projects[1].threads.workspace = 'hidden-folder';
+  const { next } = await stream(port);
+  for (const view of [await api(200, 'health'), await api(200, 'state'), await next('snapshot')]) {
+    assert.deepEqual(view.projects.map(p => p.inboxGroup), ['alpha', 'alpha', 'gamma']);
+    assert.equal(view.projects[0].threads, undefined);
+    assert.deepEqual(view.projects[1].threads, { codex: 'demo-run', orchestratorHub: 'demo-hub' });
+    assert.doesNotMatch(JSON.stringify(view), /reportsDir|workspace|hidden-folder|dirKey/);
+  }
+  await fs.writeFile(path.join(inbox, fileName), 'Session: demo-run\r\n## Session Health\r\nStatus: GREEN\r\n');
+  const event = await next('report:unmatched');
+  assert.deepEqual(event.groupProjectIds, ['alpha', 'beta']);
+  const { unmatchedReports } = await api(200, 'state');
+  assert.equal(unmatchedReports.length, 1);
+  const body = { reportId: unmatchedReports[0].id };
+  for (const projectId of ['gamma', 'beta']) {
+    const { task } = await api(201, 'tasks', 'POST', { ...input, projectId, dispatchImmediately: true });
+    await next('task:created');
+    const route = 'tasks/' + task.id + '/complete';
+    if (projectId === 'gamma') {
+      assert.equal(await api(400, route, 'POST', body), 'INVALID_REPORT');
+    } else {
+      const ready = await api(200, route, 'POST', body);
+      assert.equal(ready.task.report.projectId, 'beta');
+      assert.deepEqual((await next('task:ready')).groupProjectIds, ['alpha', 'beta']);
+      assert.deepEqual((await api(200, 'state')).unmatchedReports, []);
+    }
+  }
+});
+
 test('real watcher streams partial, ready and unmatched events without blocking on notifier', async t => {
   const calls = [];
   const { api, port, inbox, server } = await setup(t, {
@@ -251,7 +476,8 @@ test('all assets and errors use strict headers, raw paths stay on the allowlist'
     assert.ok(text.length > 100);
   }
   for (const route of ['/../package.json', '/%2e%2e/src/config.mjs', '/src/server.mjs',
-    '/state.json', '/dir/../app.js', '//index.html', '/index.html/']) {
+    '/state.json', '/dir/../app.js', '//index.html', '/index.html/', '/icon-24.png',
+    '/public/favicon.ico', '/dir/../icon.svg', '/manifest.webmanifest/']) {
     const { res, text } = await request(port, route);
     secure(res);
     assert.equal(res.statusCode, 404);
@@ -262,6 +488,71 @@ test('all assets and errors use strict headers, raw paths stay on the allowlist'
     'X-Oversized': 'x'.repeat(http.maxHeaderSize + 1),
   }), 'INVALID_REQUEST');
   assert.deepEqual(await api(200, 'notifications/test', 'POST'), { ok: true, channel: 'noop' });
+});
+
+test('standalone manifest, page and brand share same-origin icons and theme', async t => {
+  const { port } = await setup(t);
+  const { res, text } = await request(port, '/');
+  secure(res);
+  assert.equal(res.headers['content-type'], 'text/html; charset=utf-8');
+  const head = text.split('</head>')[0];
+  assert.match(head, /rel="manifest" href="\/manifest\.webmanifest"/);
+  assert.match(head, /rel="icon" href="\/favicon\.ico"/);
+  assert.match(head, /rel="icon" href="\/icon\.svg"/);
+  assert.match(text, /class="brand" src="\/icon\.svg"/);
+  const manifest = await request(port, '/manifest.webmanifest');
+  secure(manifest.res);
+  assert.equal(manifest.res.statusCode, 200);
+  assert.equal(manifest.res.headers['content-type'], 'application/manifest+json');
+  const app = JSON.parse(manifest.text);
+  assert.equal(app.display, 'standalone');
+  assert.equal(app.start_url, '/');
+  assert.equal(app.scope, '/');
+  assert.ok(head.includes(`name="theme-color" content="${app.theme_color}"`));
+  assert.equal(app.background_color, '#0c1018');
+  assert.deepEqual(app.icons, [192, 512].map(size => ({
+    src: `/icon-${size}.png`, sizes: `${size}x${size}`, type: 'image/png',
+  })));
+  const icon = await request(port, '/icon.svg');
+  secure(icon.res);
+  assert.equal(icon.res.statusCode, 200);
+  assert.equal(icon.res.headers['content-type'], 'image/svg+xml');
+  assert.match(icon.text, /^<svg\b/);
+});
+
+test('PNG assets and every ICO frame have intact signatures, sizes and binary MIME types', async t => {
+  const { port } = await setup(t);
+  async function binary(route, type) {
+    const { res, bytes } = await request(port, route);
+    secure(res);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.headers['content-type'], type);
+    return bytes;
+  }
+  function checkPng(bytes, size) {
+    assert.equal(bytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+    assert.equal(bytes.toString('ascii', 12, 16), 'IHDR');
+    assert.equal(bytes.readUInt32BE(16), size);
+    assert.equal(bytes.readUInt32BE(20), size);
+    assert.equal(bytes.toString('ascii', bytes.length - 8, bytes.length - 4), 'IEND');
+  }
+  for (const size of [192, 512]) checkPng(await binary(`/icon-${size}.png`, 'image/png'), size);
+  const ico = await binary('/favicon.ico', 'image/x-icon');
+  assert.equal(ico.subarray(0, 4).toString('hex'), '00000100');
+  const sizes = [16, 24, 32, 48, 256];
+  assert.equal(ico.readUInt16LE(4), sizes.length);
+  let offset = 6 + 16 * sizes.length;
+  for (const [index, size] of sizes.entries()) {
+    const entry = 6 + index * 16;
+    assert.equal(ico[entry] || 256, size);
+    assert.equal(ico[entry + 1] || 256, size);
+    assert.equal(ico.readUInt16LE(entry + 6), 32);
+    assert.equal(ico.readUInt32LE(entry + 12), offset);
+    const length = ico.readUInt32LE(entry + 8);
+    checkPng(ico.subarray(offset, offset + length), size);
+    offset += length;
+  }
+  assert.equal(offset, ico.length);
 });
 
 test('manual chat completion needs no report and duplicate report bindings map to 409', async t => {
@@ -352,6 +643,189 @@ test('static UI contains no unsafe DOM sinks, executable attributes or external 
       assert.match(source, /fetch\('\/api\/'/);
     }
   }
+});
+
+// Exercise the actual page listeners with an isolated document, clock and clipboard.
+async function page({ tasks = [], unmatchedReports = [] } = {}) {
+  const controls = new Map();
+  const timers = new Map();
+  const get = name => {
+    if (!controls.has(name)) controls.set(name, {
+      value: '', listeners: {}, options: [], style: { setProperty() {} }, classList: { toggle() {} },
+      addEventListener(type, fn) { this.listeners[type] = fn; },
+      dispatchEvent(event) { return this.listeners[event.type]?.({ target: this, ...event, type: event.type }); },
+      focus() { document.activeElement = this; },
+      select() { this.selected = true; },
+      matches(selector) { return selector.includes(this.tagName); },
+      closest: get, querySelector: get, querySelectorAll: () => [], setAttribute() {},
+      append(...items) { this.options.push(...items); },
+      replaceChildren(...items) { this.options = items; },
+      cloneNode() { return this; },
+    });
+    return controls.get(name);
+  };
+  const document = get('document');
+  document.createElement = () => get(Symbol());
+  get('#create').elements = { namedItem: get };
+  for (const name of ['QUEUED', 'RUNNING', 'READY_TO_RELAY', 'RELAYED']) {
+    const lane = get('#' + name);
+    lane.previousElementSibling = get(name + '-heading');
+    lane.parentElement = get(name + '-lane');
+  }
+  const projects = [
+    { id: 'alpha', name: 'Alpha', inboxGroup: 'alpha',
+      threads: { codex: 'alpha-dev', antigravity: 'alpha-hub', orchestratorHub: 'other' } },
+    { id: 'beta', name: 'Beta', inboxGroup: 'alpha',
+      threads: { codex: 'beta-dev', claude: 'beta-review', orchestratorHub: 'beta-hub' } },
+    { id: 'gamma', name: 'Gamma', inboxGroup: 'gamma' },
+  ];
+  const clipboard = {};
+  const events = get('events');
+  const requests = [];
+  const source = await fs.readFile(new URL('../public/app.js', import.meta.url), 'utf8');
+  runInNewContext(source, {
+    document, navigator: { clipboard }, Event, EventSource: class { constructor() { return events; } },
+    setTimeout(fn, ms) { timers.set(ms, fn); return ms; }, clearTimeout(ms) { timers.delete(ms); },
+    fetch: async (url, options) => {
+      requests.push([url, options.method]);
+      let result = { fields: { projectId: 'beta', targetAgent: 'Claude', targetThread: '', relayTarget: 'Explicit' }, warnings: [] };
+      if (url === '/api/state') result = { projects, notifications: {}, tasks, unmatchedReports };
+      if (url === '/api/config/reload') result = { ok: true, projectCount: projects.length, warnings: [] };
+      return { ok: true, json: async () => result };
+    },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  return { get, timers, document, clipboard, events, requests };
+}
+
+test('live snapshots update project lists and defaults without clearing drafts or overriding edits', async () => {
+  const { get, events, requests } = await page();
+  const send = (type, data) => events.dispatchEvent({ type, data: JSON.stringify(data) });
+  const fields = { '#card': 'To: Codex', title: 'Work in progress', instructionText: 'first\nsecond', relayTarget: 'custom' };
+  get('targetAgent').value = 'Codex';
+  get('targetAgent').dispatchEvent({ type: 'input' });
+  for (const [name, value] of Object.entries(fields)) {
+    get(name).value = value;
+    get(name).dispatchEvent({ type: 'input' });
+  }
+  const snapshot = {
+    projects: [
+      { id: 'alpha', name: 'Renamed', threads: { codex: 'CI/CD', antigravity: 'new-hub' } },
+      { id: 'delta', name: 'New Project' },
+    ],
+    tasks: [], notifications: { enabled: true, browserAudio: true }, unmatchedReports: [],
+  };
+  send('snapshot', snapshot);
+  assert.equal(get('projectId').value, 'alpha');
+  assert.deepEqual(get('projectId').options.map(p => p.value), ['', 'alpha', 'delta']);
+  assert.equal(get('#projects').options.length, 3);
+  assert.equal(get('targetThread').value, 'CI/CD');
+  send('config:reloaded', { projectCount: 2, warnings: ['重启提示'] });
+  assert.match(get('#toast').textContent, /配置已热更新 · 2 个项目.*重启提示/);
+  get('targetThread').value = 'typed';
+  get('targetThread').dispatchEvent({ type: 'input' });
+  snapshot.projects[0].threads.codex = '9.7/9.8';
+  send('snapshot', snapshot);
+  assert.equal(get('targetThread').value, 'typed');
+  send('config:error', { message: 'JSON 格式无效' });
+  assert.equal(get('#toast').textContent, 'JSON 格式无效');
+  await get('#reload').dispatchEvent({ type: 'click' });
+  assert.deepEqual(requests.at(-1), ['/api/config/reload', 'POST']);
+  assert.equal(get('#toast').textContent, '配置已热更新 · 3 个项目');
+  assert.equal(get('#reload').disabled, false);
+  snapshot.projects.shift();
+  send('snapshot', snapshot);
+  assert.equal(get('projectId').value, '');
+  for (const [name, value] of Object.entries(fields)) assert.equal(get(name).value, value);
+});
+
+test('tray filter includes siblings and offers running tasks from this group with project labels', async () => {
+  const { get } = await page({
+    tasks: ['alpha', 'beta', 'gamma'].map(id => ({
+      id, projectId: id, title: 'Check', dispatchedAt: new Date().toISOString(), status: 'RUNNING',
+    })),
+    unmatchedReports: [{ id: 'sample', fileName, projectId: 'alpha' }],
+  });
+  const choose = label => get('#projects').options
+    .find(button => button.options.some(span => span.textContent === label)).listeners.click();
+  choose('Beta');
+  assert.equal(get('#tray').hidden, false);
+  const [report] = get('#reports').options;
+  const select = report.options.find(node => node.options.some(item => item.value === 'alpha'));
+  assert.deepEqual(select.options.slice(1).map(item => item.textContent), ['[Alpha] Check', '[Beta] Check']);
+  choose('Gamma');
+  assert.equal(get('#tray').hidden, true);
+});
+
+test('global paste preserves editable fields, triggers parsing and needs no clipboard permission', async () => {
+  const { get, document, timers } = await page();
+  let prevented = false;
+  const paste = () => document.dispatchEvent({
+    type: 'paste', preventDefault() { prevented = true; },
+    clipboardData: { getData(type) { assert.equal(type, 'text/plain'); return 'To: Claude'; } },
+  });
+  for (const tagName of ['input', 'textarea', 'select']) {
+    document.activeElement = get(tagName);
+    document.activeElement.tagName = tagName;
+    paste();
+    assert.equal(prevented, false);
+  }
+  document.activeElement = get('body');
+  paste();
+  assert.equal(prevented, true);
+  assert.equal(get('#card').value, 'To: Claude');
+  assert.equal(document.activeElement, get('#card'));
+  assert.equal(get('#toast').textContent, '已粘贴路由卡并开始解析');
+  await timers.get(280)();
+  assert.equal(get('targetThread').value, 'beta-review');
+  assert.equal(get('relayTarget').value, 'Explicit');
+});
+
+test('Edge paste fallback selects the card on rejection or timeout and ignores late reads', async () => {
+  const { get, timers, document, clipboard } = await page();
+  let finish;
+  clipboard.readText = () => new Promise(resolve => { finish = resolve; });
+  const pending = get('#paste').dispatchEvent({ type: 'click' });
+  timers.get(500)();
+  await pending;
+  assert.equal(document.activeElement, get('#card'));
+  assert.equal(get('#card').selected, true);
+  assert.match(get('#toast').textContent, /Ctrl\+V/);
+  get('#card').value = 'manual';
+  finish('late');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(get('#card').value, 'manual');
+  get('#card').selected = false;
+  clipboard.readText = async () => { throw new Error('denied'); };
+  await get('#paste').dispatchEvent({ type: 'click' });
+  assert.equal(get('#card').selected, true);
+  assert.equal(timers.has(500), false);
+});
+
+test('project and agent changes replace only automatic thread and return defaults', async () => {
+  const { get } = await page();
+  const change = (name, value) => {
+    get(name).value = value;
+    get(name).dispatchEvent({ type: name === 'projectId' ? 'change' : 'input' });
+  };
+  change('targetAgent', 'CoDeX');
+  assert.equal(get('targetThread').value, 'alpha-dev');
+  assert.equal(get('relayTarget').value, 'alpha-hub');
+  change('projectId', 'beta');
+  assert.equal(get('targetThread').value, 'beta-dev');
+  assert.equal(get('relayTarget').value, 'beta-hub');
+  change('targetThread', 'custom');
+  change('targetAgent', 'CLAUDE');
+  assert.equal(get('targetThread').value, 'custom');
+  change('relayTarget', 'chosen');
+  change('projectId', 'gamma');
+  assert.equal(get('targetThread').value, 'custom');
+  assert.equal(get('relayTarget').value, 'chosen');
+  change('targetThread', '');
+  change('projectId', 'alpha');
+  change('targetAgent', 'Antigravity');
+  assert.equal(get('targetThread').value, 'alpha-hub');
+  assert.equal(get('relayTarget').value, 'chosen');
 });
 
 test('CLI checks config without starting services, validates overrides and guides missing-file recovery', () => {

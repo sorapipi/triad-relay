@@ -50,7 +50,7 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--m
 }
 .toolbar { min-height: 70px; gap: 22px }
 h1 { font: 700 23px/1.2 "Segoe UI", system-ui, sans-serif; letter-spacing: -.8px }
-.brand { width: 33px; height: 33px; fill: var(--mint); stroke: none }
+.brand { flex-shrink: 0 }
 #live { border-left: 1px solid #334056; padding-left: 21px; color: var(--amber); font-size: 13px }
 #live.connected { color: var(--mint) }
 #live::before, .dot {
@@ -176,7 +176,8 @@ pre { font: 12px/1.7 var(--mono); white-space: pre-wrap; background: #0b171b; bo
 @media (max-width: 620px) {
   .wrap { width: 93% }
   h1 { font-size: 21px }
-  .tools { width: 100%; justify-content: space-between }
+  .tools { width: 100%; justify-content: space-between; flex-wrap: wrap; gap: 8px }
+  .tools button { padding-inline: 7px; gap: 5px }
   #live { margin-left: auto; border: 0 }
   nav { gap: 8px; padding: 14px 0 }
   nav button { font-size: 12px; padding: 7px 10px; gap: 6px }

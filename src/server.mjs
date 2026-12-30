@@ -1,11 +1,17 @@
 import http from 'node:http';
+import { watch } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 import { parseRoutingCard } from './parser.mjs';
 import { StateError } from './state.mjs';
+import {
+  ConfigError, fileNameKey, groupInboxes, loadConfig, publicThreads, validateConfig,
+} from './config.mjs';
 
 const LIMIT = 256 * 1024;
+const RESTART_WARNING = '端口或状态文件路径变更需重启生效，其余项目与通知配置已热更新';
 const HEADERS = {
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; manifest-src 'self'; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
@@ -16,6 +22,11 @@ const assets = new Map([
   ['/index.html', ['index.html', 'text/html']],
   ['/styles.css', ['styles.css', 'text/css']],
   ['/app.js', ['app.js', 'text/javascript']],
+  ['/favicon.ico', ['favicon.ico', 'image/x-icon']],
+  ['/icon.svg', ['icon.svg', 'image/svg+xml']],
+  ['/icon-192.png', ['icon-192.png', 'image/png']],
+  ['/icon-512.png', ['icon-512.png', 'image/png']],
+  ['/manifest.webmanifest', ['manifest.webmanifest', 'application/manifest+json']],
 ]);
 const noop = async () => ({ ok: true, channel: 'noop' });
 const conflicts = new Set(['ALREADY_RELAYED', 'INVALID_TRANSITION', 'REPORT_ALREADY_BOUND']);
@@ -99,11 +110,20 @@ function publicStatus({ projectId, watcherStatus, error }) {
 }
 
 export function createRelayServer({
-  config, stateStore, watcher, version = '1.0.0',
+  config, stateStore, watcher, version = '1.0.1',
+  configPath, configuredPort = config.server.port,
   notifier = { notifyTaskReady: noop, sendTest: noop },
 }) {
   const { host, port: requestedPort } = config.server;
   if (host !== '127.0.0.1') throw new Error('Loopback host required');
+  let { byProject } = groupInboxes(config.projects);
+  const resolvedConfigPath = configPath && path.resolve(configPath);
+  const stateFile = config.stateFile;
+  let configWatcher;
+  let reloadTimer;
+  let reloadQueue = Promise.resolve();
+  let switching = false;
+  let stopping = false;
   const clients = new Set();
   const sockets = new Set();
   let sequence = 0;
@@ -113,10 +133,11 @@ export function createRelayServer({
 
   function overview() {
     const watcherStatuses = watcher.getStatuses().map(publicStatus);
-    const projects = config.projects.map(({ id, name, color, defaultRelayMode }) => {
+    const projects = config.projects.map(({ id, name, color, defaultRelayMode, threads }) => {
       const status = watcherStatuses.find(item => item.projectId === id);
       return {
         id, name, color, defaultRelayMode, watcherStatus: status?.watcherStatus ?? 'STARTING',
+        inboxGroup: byProject.get(id).primaryId, threads: publicThreads(threads),
         ...(status?.error && { error: status.error }),
       };
     });
@@ -124,7 +145,7 @@ export function createRelayServer({
   }
 
   function snapshot() {
-    const { tasks, unmatchedReports } = stateStore.getSnapshot();
+    const { tasks, unmatchedReports } = stateStore.getBoardState();
     const { enabled, sound, browserAudio } = config.notifications;
     return {
       ...overview(), notifications: { enabled, sound, browserAudio }, tasks, unmatchedReports,
@@ -144,6 +165,8 @@ export function createRelayServer({
 
   function broadcast(event, data) {
     if (!/^[\w:-]+$/.test(event)) throw new Error('Invalid event name');
+    // A reload publishes all watcher statuses in one consistent snapshot.
+    if (switching && event === 'watcher:status') return;
     const payload = frame(event, event === 'watcher:status' ? publicStatus(data) : data);
     for (const client of clients) send(client, payload);
     if (event === 'task:ready' && config.notifications.enabled && data.task.source !== 'manual') {
@@ -152,6 +175,65 @@ export function createRelayServer({
       Promise.resolve().then(() => notifier.notifyTaskReady(task, project))
         .catch(error => console.error('Notification failed:', error?.message ?? error));
     }
+  }
+
+  function reloadFailure(error) {
+    let message = '配置重载失败，请检查配置文件和本地读写权限。';
+    if (error instanceof ConfigError && error.field) message = '配置字段无效 · ' + error.field;
+    if (error?.cause instanceof SyntaxError) message = '配置文件 JSON 格式无效，请修正后重新保存。';
+    if (!stopping) broadcast('config:error', { message });
+    return new RequestError(400, 'CONFIG_RELOAD_FAILED', message);
+  }
+
+  async function applyConfig() {
+    if (stopping) throw new RequestError(503, 'SERVER_STOPPING');
+    try {
+      if (!resolvedConfigPath) throw new Error('Missing configuration path');
+      const next = await loadConfig(resolvedConfigPath);
+      const restart = next.server.port !== configuredPort || fileNameKey(next.stateFile) !== fileNameKey(stateFile);
+      // Recheck the read-only boundary against the actual store, even if the
+      // edited file also specified a different stateFile. Keep CLI overrides.
+      next.server.port = requestedPort;
+      next.stateFile = stateFile;
+      const effective = validateConfig(next);
+      const groups = groupInboxes(effective.projects);
+      switching = true;
+      await watcher.reload(effective);
+      config = effective;
+      byProject = groups.byProject;
+      notifier.setOptions?.(config.notifications);
+      const result = { projectCount: config.projects.length, warnings: restart ? [RESTART_WARNING] : [] };
+      // Deliver both frames together even when a large snapshot causes backpressure.
+      const update = frame('snapshot', snapshot()) + frame('config:reloaded', result);
+      for (const client of clients) send(client, update);
+      return { ok: true, ...result };
+    } catch (error) {
+      throw reloadFailure(error);
+    } finally {
+      switching = false;
+    }
+  }
+
+  function reloadConfig() {
+    clearTimeout(reloadTimer);
+    const operation = reloadQueue.then(applyConfig);
+    // The next save must still run after an invalid edit. Automatic failures
+    // are reported via SSE, while a manual caller receives the original error.
+    reloadQueue = operation.catch(() => {});
+    return operation;
+  }
+
+  function watchConfig() {
+    const basename = fileNameKey(path.basename(resolvedConfigPath));
+    configWatcher = watch(path.dirname(resolvedConfigPath), { persistent: true, recursive: false },
+      (_event, name) => {
+        if (stopping || (name != null && fileNameKey(String(name)) !== basename)) return;
+        clearTimeout(reloadTimer);
+        reloadTimer = setTimeout(reloadConfig, 350);
+      });
+    configWatcher.on('error', () => {
+      if (!stopping) broadcast('config:error', { message: '配置目录监听中断，请使用「重载配置」。' });
+    });
   }
 
   function subscribe(res) {
@@ -195,7 +277,10 @@ export function createRelayServer({
         broadcast('task:deleted', { deletedId: id });
         return json(res, 200, { deletedId: id });
     }
-    broadcast(event, { projectId: task.projectId, task, report: task.report });
+    broadcast(event, {
+      projectId: task.projectId, task, report: task.report,
+      ...(event === 'task:ready' && { groupProjectIds: byProject.get(task.projectId)?.groupProjectIds }),
+    });
     json(res, 200, { task });
   }
 
@@ -208,10 +293,15 @@ export function createRelayServer({
     if (method === 'GET' && assets.has(route)) {
       const [file, type] = assets.get(route);
       const content = await readFile(new URL('../public/' + file, import.meta.url));
-      res.writeHead(200, { 'Content-Type': type + '; charset=utf-8' });
+      res.writeHead(200, { 'Content-Type': type.startsWith('text/') ? type + '; charset=utf-8' : type });
       return res.end(content);
     }
     const body = writing ? await readBody(req) : {};
+    if (method === 'POST' && route === '/api/config/reload') {
+      return json(res, 200, await reloadConfig());
+    }
+    await reloadQueue;
+    if (stopping) throw new RequestError(503, 'SERVER_STOPPING');
     switch (method + ' ' + route) {
       case 'GET /api/health':
         return json(res, 200, {
@@ -285,6 +375,7 @@ export function createRelayServer({
     getUrl: () => address?.url,
     async start() {
       if (address) return { ...address };
+      stopping = false;
       await new Promise((resolve, reject) => {
         server.once('error', reject);
         server.listen(requestedPort, host, () => {
@@ -295,6 +386,14 @@ export function createRelayServer({
       const { port } = server.address();
       address = { host, port, url: `http://${host}:${port}` };
       startedAt = Date.now();
+      if (resolvedConfigPath) {
+        try {
+          watchConfig();
+        } catch (error) {
+          await this.stop();
+          throw error;
+        }
+      }
       heartbeat = setInterval(() => {
         for (const client of clients) send(client, ': ping\n\n');
       }, 15000);
@@ -302,7 +401,12 @@ export function createRelayServer({
     },
     async stop() {
       if (!address) return;
+      stopping = true;
+      configWatcher?.close();
+      clearTimeout(reloadTimer);
       clearInterval(heartbeat);
+      await reloadQueue;
+      if (resolvedConfigPath) await watcher.stop();
       for (const client of clients) client.end();
       clients.clear();
       const closed = new Promise(resolve => server.close(resolve));

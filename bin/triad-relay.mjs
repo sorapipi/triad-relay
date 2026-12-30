@@ -41,6 +41,7 @@ async function main(args) {
   if (args.includes('--help') || args.includes('-h')) return console.log(usage);
   const flags = options(args);
   let config = await loadConfig(flags.config);
+  const configuredPort = config.server.port;
   if (flags.port !== undefined) {
     config.server.port = flags.port;
     config = validateConfig(config);
@@ -59,11 +60,13 @@ async function main(args) {
     config, stateStore, onEvent: (event, data) => server.broadcast(event, data),
   });
   const notifier = createNotifier(config.notifications);
-  const server = createRelayServer({ config, watcher, stateStore, notifier, version });
+  const server = createRelayServer({
+    config, configPath: flags.config, configuredPort, watcher, stateStore, notifier, version,
+  });
   const { url } = await server.start();
   let stopping;
   function stop() {
-    stopping ??= watcher.stop().finally(() => server.stop());
+    stopping ??= server.stop();
     return stopping;
   }
   for (const signal of ['SIGINT', 'SIGTERM']) {

@@ -4,7 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#111722">
   <title>triad-relay · 任务看板</title>
+  <link rel="icon" href="/favicon.ico" type="image/x-icon" sizes="16x16 24x24 32x32 48x48 256x256">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" sizes="any">
+  <link rel="manifest" href="/manifest.webmanifest">
   <link rel="stylesheet" href="/styles.css">
   <script type="module" src="/app.js"></script>
 </head>
@@ -13,6 +17,7 @@
     <symbol id="route" viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="18" r="3"/><path d="M9 6h7a3 3 0 0 1 0 6H8a3 3 0 0 0 0 6h7"/></symbol>
     <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
     <symbol id="bell" viewBox="0 0 24 24"><path d="M5 10a7 7 0 0 1 14 0c0 4 2 5 2 7H3c0-2 2-3 2-7Zm5 10a3 3 0 0 0 4 0"/></symbol>
+    <symbol id="refresh" viewBox="0 0 24 24"><path d="M20 4v6h-6M4 20v-6h6M20 10a8 8 0 0 0-15-2M4 14a8 8 0 0 0 15 2"/></symbol>
     <symbol id="audio" viewBox="0 0 24 24"><path d="M3 9h4l5-5v16l-5-5H3zM16 8q4 4 0 8M19 5q7 7 0 14"/></symbol>
     <symbol id="stack" viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
     <symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
@@ -26,10 +31,11 @@
   </svg>
   <header class="top">
     <div class="wrap toolbar">
-      <h1><svg class="brand" viewBox="0 0 36 36" aria-hidden="true"><path d="M2 24 14 4h8L10 24zM13 24 24 6l4 7-7 11zM6 32l3-5h14l6-10 5 8-4 7z"/></svg>triad-relay</h1>
+      <h1><img class="brand" src="/icon.svg" width="36" height="36" alt="">triad-relay</h1>
       <span id="live" role="status">重连中</span>
       <div class="tools">
         <button id="sound" role="switch" aria-checked="false" disabled><svg><use href="#audio"/></svg>提示音<span class="toggle"></span></button>
+        <button id="reload" type="button"><svg><use href="#refresh"/></svg>重载配置</button>
         <button id="test"><svg><use href="#bell"/></svg>测试通知</button>
       </div>
     </div>

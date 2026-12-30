@@ -24,11 +24,52 @@ export class ConfigError extends Error {
 }
 
 function check(valid, field) {
-  if (!valid) throw new ConfigError(`Invalid configuration field: ${field}`);
+  if (!valid) {
+    const error = new ConfigError(`Invalid configuration field: ${field}`);
+    error.field = field;
+    throw error;
+  }
 }
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const nonempty = value => typeof value === 'string' && value.trim() && !value.includes('\0');
+
+export const fileNameKey = name => process.platform === 'win32' ? name.toLowerCase() : name;
+export const normalizeDirKey = dir => fileNameKey(path.resolve(dir));
+
+// All consumers use configuration order to pick the public ID of a shared inbox.
+export function groupInboxes(projects) {
+  const groups = new Map();
+  const byProject = new Map();
+  for (const project of projects) {
+    const { id, reportsDir } = project;
+    const dirKey = reportsDir ? normalizeDirKey(reportsDir) : id;
+    if (!groups.has(dirKey)) {
+      groups.set(dirKey, { dirKey, reportsDir, primaryId: id, projects: [], groupProjectIds: [] });
+    }
+    const group = groups.get(dirKey);
+    group.projects.push(project);
+    group.groupProjectIds.push(id);
+    byProject.set(id, group);
+  }
+  return { groups: [...groups.values()], byProject };
+}
+
+const threadKeys = ['orchestratorHub', 'antigravity', 'codex', 'claude'];
+
+export function publicThreads(threads) {
+  if (!isObject(threads)) return undefined;
+  const result = {};
+  for (const key of threadKeys) {
+    const value = threads[key];
+    // Slashes in titles such as CI/CD are ordinary text.
+    if (Object.hasOwn(threads, key) && typeof value === 'string' &&
+        !/[\\\x00-\x1f\x7f-\x9f]/.test(value) && !/^(?:\/|~\/|[a-z]:\/)/i.test(value)) {
+      result[key] = value;
+    }
+  }
+  return result;
+}
 
 export function validateConfig(rawConfig, baseDir = process.cwd()) {
   check(isObject(rawConfig), 'root');
@@ -64,6 +105,7 @@ export function validateConfig(rawConfig, baseDir = process.cwd()) {
     const key = `projects[${i}]`;
     check(isObject(project), key);
     const { id, color, reportsDir, defaultRelayMode } = project;
+    if (project.name !== undefined) check(nonempty(project.name), key + '.name');
     check(typeof id === 'string' && /^[a-z0-9][a-z0-9_-]{0,47}$/.test(id) && !ids.has(id), key + '.id');
     ids.add(id);
     check(typeof color === 'string' && /^#[0-9a-f]{6}$/i.test(color), key + '.color');
@@ -74,7 +116,14 @@ export function validateConfig(rawConfig, baseDir = process.cwd()) {
     const relative = path.relative(dir, config.stateFile);
     check(path.isAbsolute(relative) || relative.startsWith('..' + path.sep) || relative === '..',
       'stateFile inside reportsDir');
-    return { ...project, name: project.name ?? id, reportsDir: dir };
+    const result = { ...project, name: project.name ?? id, reportsDir: dir };
+    if (Object.hasOwn(project, 'threads')) {
+      const { threads } = project;
+      check(isObject(threads) && Object.entries(threads).every(([name, value]) =>
+        !name.includes('\0') && typeof value === 'string' && !value.includes('\0')), key + '.threads');
+      result.threads = publicThreads(threads);
+    }
+    return result;
   });
   return config;
 }

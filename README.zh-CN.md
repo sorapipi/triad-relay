@@ -56,11 +56,13 @@ copy config.example.json config.json
 cp config.example.json config.json
 ```
 
-编辑 `config.json`，至少保留一个项目。将各项目的 `reportsDir` 指向各自已有的报告盒，移除不用的示例。相对路径以配置文件所在目录为基准。`stateFile` 必须放在所有监听目录之外。某个目录缺失时，该项目显示 `MISSING_DIR`，其他项目继续运行。修正路径后重启即可。
+编辑 `config.json`，至少保留一个项目。将各项目的 `reportsDir` 指向已有报告盒，移除不用的示例。相对路径以配置文件所在目录为基准。`stateFile` 必须放在所有监听目录之外。某个目录缺失时，该项目显示 `MISSING_DIR`，其他项目继续运行。修正路径后重启即可。
+
+多个项目可以共用 `reportsDir`。同一目录只监听一次，每份报告只匹配组内得分最高的一项任务。未匹配报告只进入托盘一次，筛选组内任一项目都能看到。
 
 ### 3. 启动看板
 
-Windows 用户可双击 [scripts/start-windows.bat](scripts/start-windows.bat)。脚本先校验配置，若指定端口已有健康实例则直接打开浏览器，否则启动服务并等待就绪，最长约 10 秒。
+Windows 用户可双击 [scripts/start-windows.bat](scripts/start-windows.bat)。脚本先校验配置，复用已有的健康实例，或启动服务并等待就绪，最长约 10 秒。优先用 Edge、其次用 Chrome 打开独立窗口，两者都找不到时使用默认浏览器。
 
 所有平台也可以在项目根目录运行以下命令。
 
@@ -70,11 +72,22 @@ npm start
 
 打开终端打印的地址，默认为 [http://127.0.0.1:4173](http://127.0.0.1:4173)。运行期间保留终端，按 `Ctrl+C` 停止服务。需要重复启动时建议使用固定端口，同一份状态文件只供一个服务实例使用。
 
+### Windows 固定到任务栏（专属图标 & 无黑框独立窗口）
+
+1. 如有旧版服务运行，先停止一次，以便快捷方式启动新版。使用固定的 `server.port`（默认 `4173`），在项目根目录运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-windows-shortcut.ps1`，桌面和开始菜单会出现 **Triad Relay**。如需登录时仅静默启动服务，在命令末尾加上 `--startup`。
+2. 右键桌面或开始菜单里的 **Triad Relay**，选择「固定到任务栏」（可能在「显示更多选项」里）。固定这个快捷方式，重启后点击就能拉起后台。若要固定浏览器安装的应用，请启用 `--startup` 并先运行一次快捷方式，再用 Edge 或 Chrome 打开看板地址，选择「安装为应用」并固定该应用。
+
+关闭窗口后服务仍在运行。要取消登录自启，按 `Win+R` 打开 `shell:startup`，移除其中的 **Triad Relay**。若系统禁用了 Windows Script Host 或缺少 VBScript，可用上面的批处理脚本启动。
+
 ---
 
 ## 试用路由卡
 
 把三至四行路由卡粘贴到建单区。字段支持中英文，用空行隔开指令正文。请将示例项目改成配置中的项目名称或 ID。
+
+焦点在表单控件外时，按 **Ctrl+V** 可直接粘贴路由卡，无须授予网页读取剪贴板的权限。若 Edge `--app` 独立窗口的粘贴按钮未响应，500 毫秒后看板会选中路由卡输入框，此时直接按 **Ctrl+V** 即可。
+
+项目可选配 `threads`（`codex`、`claude`、`antigravity`、`orchestratorHub`）自动带出线程名。回传目标优先使用 `antigravity`，其次使用 `orchestratorHub`。切换项目或 Agent 时会保留手动修改的内容。
 
 ```text
 发往：Runner / demo-run
@@ -97,7 +110,7 @@ npm start
 
 - **多项目只读监听。** 合并 Windows 连续写入事件，等待两次检查的文件大小和修改时间一致，再检查报告尾部。即使丢失最后一次事件，也会在有限时间内轮询补检。超过 512 KiB 的报告会被拒绝。
 - **双格式与盲审兼容。** 当前格式如 `2026-04-12_01_runner_check.md` 使用 `## Session Health` 区块。时间戳格式如 `20260412-120000_demo_runner_pass.md` 使用 `Session Health: OK` 或 `SUGGEST_ROTATE`。Tier 2 严格盲审报告可凭 `Blind Isolation Declaration` 与明确的 Verdict 判定完整，无须健康状态尾注。
-- **离线补漏。** 启动时补收与运行中任务匹配的报告，静默记录其他既有完整报告。新到的未匹配报告进入托盘，可绑定到同项目运行中的任务、复制路径或忽略。
+- **离线补漏。** 启动时补收与运行中任务匹配的报告，静默记录其他既有完整报告。新到的未匹配报告进入托盘，可绑定到共享该报告盒的任一运行中任务、复制路径或忽略。
 - **桌面提醒。** 自动匹配成功后，Windows 优先使用原生 Toast，失败时尝试托盘气球通知。macOS 使用 `osascript`，Linux 使用 `notify-send`。手动标完成不会触发桌面通知。系统工具不可用时，看板仍通过 SSE 实时更新。
 
 在 `notifications` 中，`enabled` 控制自动桌面提醒，`sound` 控制 Windows 和 macOS 的声音请求，`browserAudio` 设置浏览器提示音的初始偏好。Linux 声音遵循桌面通知服务设置。首次与页面交互后，浏览器才能播放提示音。关闭自动提醒后仍可点击「测试通知」。共享屏幕时请留意通知预览可能显示项目名和任务名。

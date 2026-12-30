@@ -94,6 +94,9 @@ export function createNotifier(options = {}, deps = {}) {
   }
 
   return {
+    setOptions(next) {
+      options = next;
+    },
     async notifyTaskReady(task, project) {
       if (options.enabled === false) return { ok: true, channel: 'disabled' };
       const health = task.report?.health?.raw || task.report?.verdict || 'READY';
