@@ -2,10 +2,12 @@ import http from 'node:http';
 import { watch } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { parseRoutingCard } from './parser.mjs';
 import { StateError } from './state.mjs';
 import {
-  ConfigError, fileNameKey, groupInboxes, loadConfig, publicThreads, validateConfig,
+  ConfigError, fileNameKey, groupInboxes, loadConfig, publicThreads, readConfigSource,
+  saveConfigSource, THREAD_KEYS, validateConfig,
 } from './config.mjs';
 
 const LIMIT = 256 * 1024;
@@ -109,8 +111,22 @@ function publicStatus({ projectId, watcherStatus, error }) {
   return { projectId, watcherStatus, ...(error && { error }) };
 }
 
+function threadEdit(id, body) {
+  const { agent, thread } = body;
+  if (!THREAD_KEYS.includes(agent)) throw new RequestError(400, 'INVALID_AGENT');
+  if (typeof thread !== 'string' || thread.trim().length > 160 ||
+      publicThreads({ [agent]: thread })[agent] === undefined ||
+      publicThreads({ [agent]: thread.trim() })[agent] === undefined) {
+    throw new RequestError(400, 'INVALID_THREAD');
+  }
+  if (Object.keys(body).some(key => key !== 'agent' && key !== 'thread')) {
+    throw new RequestError(400, 'INVALID_BODY');
+  }
+  return { id, agent, thread: thread.trim() };
+}
+
 export function createRelayServer({
-  config, stateStore, watcher, version = '1.0.1',
+  config, stateStore, watcher, version = '1.2.0',
   configPath, configuredPort = config.server.port,
   notifier = { notifyTaskReady: noop, sendTest: noop },
 }) {
@@ -122,6 +138,7 @@ export function createRelayServer({
   let configWatcher;
   let reloadTimer;
   let reloadQueue = Promise.resolve();
+  let lastWrite;
   let switching = false;
   let stopping = false;
   const clients = new Set();
@@ -185,11 +202,30 @@ export function createRelayServer({
     return new RequestError(400, 'CONFIG_RELOAD_FAILED', message);
   }
 
-  async function applyConfig() {
+  async function applyConfig({ edit, automatic } = {}) {
     if (stopping) throw new RequestError(503, 'SERVER_STOPPING');
+    if (!resolvedConfigPath) throw new RequestError(400, 'NO_CONFIG_FILE');
     try {
-      if (!resolvedConfigPath) throw new Error('Missing configuration path');
-      const next = await loadConfig(resolvedConfigPath);
+      // Suppress only the exact bytes we wrote, never the next external edit.
+      if (automatic && lastWrite && await readFile(resolvedConfigPath, 'utf8') === lastWrite) {
+        lastWrite = undefined;
+        return;
+      }
+      let source;
+      let next;
+      if (edit) {
+        source = await readConfigSource(resolvedConfigPath);
+        const base = path.dirname(resolvedConfigPath);
+        validateConfig(source.raw, base);
+        const project = source.raw.projects.find(p => p.id === edit.id);
+        if (!project) throw new RequestError(404, 'PROJECT_NOT_FOUND');
+        project.threads ??= {};
+        project.threads[edit.agent] = edit.thread;
+        next = validateConfig(source.raw, base);
+      } else {
+        lastWrite = undefined;
+        next = await loadConfig(resolvedConfigPath);
+      }
       const restart = next.server.port !== configuredPort || fileNameKey(next.stateFile) !== fileNameKey(stateFile);
       // Recheck the read-only boundary against the actual store, even if the
       // edited file also specified a different stateFile. Keep CLI overrides.
@@ -197,26 +233,40 @@ export function createRelayServer({
       next.stateFile = stateFile;
       const effective = validateConfig(next);
       const groups = groupInboxes(effective.projects);
+      const threadsOnly = edit && isDeepStrictEqual(effective, {
+        ...config, projects: config.projects.map(p => p.id === edit.id ?
+          { ...p, threads: { ...p.threads, [edit.agent]: edit.thread } } : p),
+      });
+      const written = edit && await saveConfigSource(resolvedConfigPath, source);
       switching = true;
-      await watcher.reload(effective);
+      if (threadsOnly) await stateStore.setProjects(effective.projects);
+      else await watcher.reload(effective);
       config = effective;
       byProject = groups.byProject;
       notifier.setOptions?.(config.notifications);
+      if (edit) {
+        lastWrite = written;
+        const state = snapshot();
+        broadcast('snapshot', state);
+        return { ok: true, project: state.projects.find(p => p.id === edit.id) };
+      }
       const result = { projectCount: config.projects.length, warnings: restart ? [RESTART_WARNING] : [] };
       // Deliver both frames together even when a large snapshot causes backpressure.
       const update = frame('snapshot', snapshot()) + frame('config:reloaded', result);
       for (const client of clients) send(client, update);
       return { ok: true, ...result };
     } catch (error) {
+      if (error instanceof RequestError) throw error;
+      lastWrite = undefined;
       throw reloadFailure(error);
     } finally {
       switching = false;
     }
   }
 
-  function reloadConfig() {
-    clearTimeout(reloadTimer);
-    const operation = reloadQueue.then(applyConfig);
+  function reloadConfig(options) {
+    if (!options?.edit) clearTimeout(reloadTimer);
+    const operation = reloadQueue.then(() => applyConfig(options));
     // The next save must still run after an invalid edit. Automatic failures
     // are reported via SSE, while a manual caller receives the original error.
     reloadQueue = operation.catch(() => {});
@@ -229,7 +279,7 @@ export function createRelayServer({
       (_event, name) => {
         if (stopping || (name != null && fileNameKey(String(name)) !== basename)) return;
         clearTimeout(reloadTimer);
-        reloadTimer = setTimeout(reloadConfig, 350);
+        reloadTimer = setTimeout(reloadConfig, 350, { automatic: true });
       });
     configWatcher.on('error', () => {
       if (!stopping) broadcast('config:error', { message: '配置目录监听中断，请使用「重载配置」。' });
@@ -300,6 +350,11 @@ export function createRelayServer({
     if (method === 'POST' && route === '/api/config/reload') {
       return json(res, 200, await reloadConfig());
     }
+    const threads = /^\/api\/projects\/([^/]+)\/threads$/.exec(route);
+    if (method === 'PATCH' && threads) {
+      const edit = threadEdit(threads[1], body);
+      return json(res, 200, await reloadConfig({ edit }));
+    }
     await reloadQueue;
     if (stopping) throw new RequestError(503, 'SERVER_STOPPING');
     switch (method + ' ' + route) {
@@ -317,7 +372,9 @@ export function createRelayServer({
         const fields = parseRoutingCard(body.text, config.projects);
         const warnings = [];
         if (!fields.targetAgent) warnings.push('未识别发往目标，请补充 Agent。');
-        if (!fields.projectId) warnings.push('未匹配到项目，请手动选择。');
+        if (!fields.projectId) warnings.push(fields.projectHint ?
+          `项目「${fields.projectHint}」尚未在 config.json 登记，请先添加项目与报告盒后再派发，避免发错！` :
+          '未匹配到项目，请手动选择。');
         return json(res, 200, { ok: true, fields, warnings });
       }
       case 'POST /api/tasks': {

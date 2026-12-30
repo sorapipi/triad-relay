@@ -89,6 +89,12 @@ Press **Ctrl+V** outside a form field to paste directly into the routing box wit
 
 Optional project `threads` entries (`codex`, `claude`, `antigravity`, `orchestratorHub`) supply thread names. The return target defaults to `antigravity`, then `orchestratorHub`. Changing the project or agent preserves manual overrides.
 
+**Before dispatch**, the board checks the project, report directory and registered Codex, Claude Code or Antigravity session. Missing projects and missing or mismatched sessions prompt for confirmation before copying, including on queued cards. Cancel to keep the clipboard and task unchanged.
+
+When you paste a routing card or create a task, the board checks for duplicates in all four states of the same project and lets you jump to the original card with one click.
+
+Create the project and session in the target app first. Enter the session name and click **已建好 · 登记此会话**. For a mismatch, restore the registered name or update it after checking the new window. Registration saves only the selected thread label in `config.json` and updates open boards. A green check confirms a label match. Always verify the actual destination window.
+
 ```text
 To: Runner / demo-run
 Project: demo-solver

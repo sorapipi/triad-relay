@@ -4,11 +4,14 @@ import http from 'node:http';
 import { once } from 'node:events';
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs/promises';
+import { promises } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { setTimeout as delay } from 'node:timers/promises';
 import { validateConfig } from '../src/config.mjs';
+import { parseRoutingCard } from '../src/parser.mjs';
 import { createStateStore } from '../src/state.mjs';
 import { createReportWatcher } from '../src/watcher.mjs';
 import { createRelayServer } from '../src/server.mjs';
@@ -147,6 +150,119 @@ async function stream(port) {
   }
   return { res, next, end: () => chunks.next() };
 }
+
+test('thread registration preserves the raw file, broadcasts once and serializes concurrent edits', async t => {
+  const { api, port, configPath, root, rawConfig, watcher } = await setup(t, undefined, true, true, true);
+  const route = 'projects/beta/threads';
+  const beta = rawConfig.projects[1];
+  beta.category = 'example';
+  rawConfig.extra = { nested: true };
+  await fs.writeFile(configPath, '\uFEFF' + JSON.stringify(rawConfig, null, 2).replaceAll('\n', '\r\n'));
+  await api(200, 'config/reload', 'POST');
+  const { next } = await stream(port);
+  await next('snapshot');
+  const before = await fs.stat(configPath);
+  const original = watcher.reload;
+  let reloads = 0;
+  watcher.reload = async config => { ++reloads; await original(config); };
+  const result = await api(200, route, 'PATCH', { agent: 'claude', thread: ' CI/CD ' });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.project.threads, { codex: 'demo-run', orchestratorHub: 'demo-hub', claude: 'CI/CD' });
+  assert.doesNotMatch(JSON.stringify(result), /workspace|reportsDir|hidden-folder|category|stateFile|dirKey/);
+  assert.deepEqual((await next('snapshot')).projects[1], result.project);
+  assert.notEqual((await fs.stat(configPath)).ino, before.ino);
+  await delay(480);
+  assert.equal(reloads, 0);
+  // A duplicate snapshot or a config:reloaded echo would precede this frame.
+  await api(200, route, 'PATCH', { agent: 'codex', thread: '' });
+  assert.equal((await next('snapshot')).projects[1].threads.codex, '');
+  await Promise.all(['antigravity', 'orchestratorHub'].map(agent =>
+    api(200, route, 'PATCH', { agent, thread: agent + '-new' })));
+  await next('snapshot');
+  const current = (await next('snapshot')).projects[1];
+  Object.assign(beta.threads, { claude: 'CI/CD', codex: '', antigravity: 'antigravity-new', orchestratorHub: 'orchestratorHub-new' });
+  const saved = await fs.readFile(configPath, 'utf8');
+  assert.match(saved, /^\uFEFF\{\r\n/);
+  assert.deepEqual(JSON.parse(saved.slice(1)), rawConfig);
+  assert.deepEqual((await api(200, 'state')).projects[1], current);
+  assert.equal((await fs.readdir(root)).some(f => f.endsWith('.tmp')), false);
+  beta.name = 'Renamed';
+  await atomicSave(configPath, rawConfig);
+  assert.equal((await next('snapshot')).projects[1].name, 'Renamed');
+  await next('config:reloaded');
+  assert.equal(reloads, 1);
+});
+
+test('registration retries transient rename locks and preserves competing editor changes', async t => {
+  const { api, configPath, root, rawConfig } = await setup(t, undefined, true, false, true);
+  const route = 'projects/alpha/threads';
+  const body = { agent: 'codex', thread: 'work' };
+  const rename = promises.rename;
+  const attempts = [];
+  const editor = JSON.stringify({ ...rawConfig, category: 'edited' });
+  promises.rename = async (from, to) => {
+    if (to !== configPath) return rename(from, to);
+    attempts.push(from);
+    if (attempts.length === 4) await fs.writeFile(configPath, editor);
+    if ([1, 2, 4].includes(attempts.length)) {
+      throw Object.assign(new Error('locked'), { code: attempts.length === 1 ? 'EPERM' : 'EBUSY' });
+    }
+    return rename(from, to);
+  };
+  syncBuiltinESMExports();
+  try {
+    await api(200, route, 'PATCH', body);
+    assert.equal(attempts.length, 3);
+    assert.equal(new Set(attempts).size, 1);
+    assert.equal(await api(400, route, 'PATCH', { ...body, thread: 'next' }), 'CONFIG_RELOAD_FAILED');
+    assert.equal(await fs.readFile(configPath, 'utf8'), editor);
+    assert.equal((await fs.readdir(root)).some(f => f.endsWith('.tmp')), false);
+    await api(200, route, 'PATCH', body);
+    assert.equal(JSON.parse(await fs.readFile(configPath, 'utf8')).category, 'edited');
+  } finally {
+    promises.rename = rename;
+    syncBuiltinESMExports();
+  }
+});
+
+test('registration rejects unsafe inputs and protected settings without touching disk', async t => {
+  const { api, configPath, rawConfig } = await setup(t, undefined, true, false, true);
+  const route = 'projects/alpha/threads';
+  const body = { agent: 'codex', thread: 'work' };
+  const original = await fs.readFile(configPath, 'utf8');
+  for (const agent of ['Codex', 'Claude Code', 'AGY', 'constructor', '__proto__', 'workspace', null, 0]) {
+    assert.equal(await api(400, route, 'PATCH', { ...body, agent }), 'INVALID_AGENT');
+  }
+  for (const thread of [1, {}, false, null, '\0', '\t', 'x\n', 'a\u0080', 'a\\b', '/box', ' ~/box',
+    'd:/box', 'Z:/', 'x'.repeat(161)]) {
+    assert.equal(await api(400, route, 'PATCH', { ...body, thread }), 'INVALID_THREAD');
+  }
+  for (const key of ['reportsDir', 'workspace', 'stateFile', 'server', 'threads', 'category']) {
+    assert.equal(await api(400, route, 'PATCH', { ...body, [key]: 'forbidden' }), 'INVALID_BODY');
+  }
+  assert.equal(await api(404, 'projects/unknown/threads', 'PATCH', body), 'PROJECT_NOT_FOUND');
+  assert.equal(await api(403, route, 'PATCH', body, { Origin: 'http://evil.example' }), 'FORBIDDEN_ORIGIN');
+  assert.equal(await api(403, route, 'PATCH', body, { 'Sec-Fetch-Site': 'cross-site' }), 'FORBIDDEN_ORIGIN');
+  assert.equal(await api(403, route, 'PATCH', body, { Host: 'evil.example' }), 'FORBIDDEN_HOST');
+  assert.equal(await api(415, route, 'PATCH', body, { 'Content-Type': 'text/plain' }), 'UNSUPPORTED_MEDIA_TYPE');
+  assert.equal(await api(413, route, 'PATCH', 'x'.repeat(256 * 1024 + 1)), 'PAYLOAD_TOO_LARGE');
+  assert.equal(await fs.readFile(configPath, 'utf8'), original);
+  const noFile = await setup(t);
+  assert.equal(await noFile.api(400, route, 'PATCH', body), 'NO_CONFIG_FILE');
+  for (const invalid of ['{"partial":', JSON.stringify({ ...rawConfig, stateFile: 'inbox/unsafe.json' })]) {
+    await fs.writeFile(configPath, invalid);
+    assert.equal(await api(400, route, 'PATCH', body), 'CONFIG_RELOAD_FAILED');
+    assert.equal(await fs.readFile(configPath, 'utf8'), invalid);
+    assert.equal((await api(200, 'state')).projects[0].threads, undefined);
+  }
+  await fs.writeFile(configPath, original);
+  const label = 'x'.repeat(160);
+  assert.deepEqual((await api(200, route, 'PATCH', { ...body, thread: ' ' + label })).project.threads, { codex: label });
+  const parsed = await api(200, 'parse-card', 'POST', { text: 'To: Claude Code\r\nProject: New Team' });
+  assert.equal(parsed.fields.projectHint, 'New Team');
+  assert.equal(parsed.fields.projectId, '');
+  assert.deepEqual(parsed.warnings, ['项目「New Team」尚未在 config.json 登记，请先添加项目与报告盒后再派发，避免发错！']);
+});
 
 test('live reload handles overwrites and repeated atomic replacements on one SSE connection', async t => {
   const calls = [];
@@ -651,13 +767,22 @@ async function page({ tasks = [], unmatchedReports = [] } = {}) {
   const timers = new Map();
   const get = name => {
     if (!controls.has(name)) controls.set(name, {
-      value: '', listeners: {}, options: [], style: { setProperty() {} }, classList: { toggle() {} },
+      value: '', listeners: {}, options: [], dataset: {}, style: { setProperty() {} },
+      classList: {
+        values: new Set(),
+        add(value) { this.values.add(value); },
+        remove(value) { this.values.delete(value); },
+        contains(value) { return this.values.has(value); },
+        toggle(value, enabled) { if (enabled) this.add(value); else this.remove(value); },
+      },
+      scrollIntoView(options) { this.scroll = { ...options }; },
       addEventListener(type, fn) { this.listeners[type] = fn; },
       dispatchEvent(event) { return this.listeners[event.type]?.({ target: this, ...event, type: event.type }); },
       focus() { document.activeElement = this; },
       select() { this.selected = true; },
       matches(selector) { return selector.includes(this.tagName); },
-      closest: get, querySelector: get, querySelectorAll: () => [], setAttribute() {},
+      closest: get, querySelector: get, querySelectorAll: () => [],
+      setAttribute(name, value) { this[name] = value; },
       append(...items) { this.options.push(...items); },
       replaceChildren(...items) { this.options = items; },
       cloneNode() { return this; },
@@ -666,8 +791,19 @@ async function page({ tasks = [], unmatchedReports = [] } = {}) {
   };
   const document = get('document');
   document.createElement = () => get(Symbol());
+  const states = ['QUEUED', 'RUNNING', 'READY_TO_RELAY', 'RELAYED'];
+  document.querySelector = selector => {
+    const task = /^\[data-task-id="([^"]+)"\]$/.exec(selector);
+    if (!task) return get(selector);
+    return states.flatMap(status => get('#' + status).options).find(node => node.dataset.taskId === task[1]);
+  };
   get('#create').elements = { namedItem: get };
-  for (const name of ['QUEUED', 'RUNNING', 'READY_TO_RELAY', 'RELAYED']) {
+  const names = [...Object.keys(input), 'relayMode'];
+  get('#create').reset = () => {
+    get('#create').dispatchEvent({ type: 'reset' });
+    for (const name of [...names, '#card']) get(name).value = '';
+  };
+  for (const name of states) {
     const lane = get('#' + name);
     lane.previousElementSibling = get(name + '-heading');
     lane.parentElement = get(name + '-lane');
@@ -679,24 +815,333 @@ async function page({ tasks = [], unmatchedReports = [] } = {}) {
       threads: { codex: 'beta-dev', claude: 'beta-review', orchestratorHub: 'beta-hub' } },
     { id: 'gamma', name: 'Gamma', inboxGroup: 'gamma' },
   ];
-  const clipboard = {};
+  for (const project of projects) project.watcherStatus = 'WATCHING';
+  const copied = [];
+  const clipboard = { writeText: async value => { copied.push(value); } };
+  const prompts = [];
+  const answers = [];
+  const edits = [];
   const events = get('events');
   const requests = [];
   const source = await fs.readFile(new URL('../public/app.js', import.meta.url), 'utf8');
   runInNewContext(source, {
+    queueMicrotask, CSS: { escape: value => String(value) },
     document, navigator: { clipboard }, Event, EventSource: class { constructor() { return events; } },
+    FormData: class { constructor() { return names.map(name => [name, get(name).value]); } },
+    confirm(message) { prompts.push(message); return answers.shift() ?? false; },
     setTimeout(fn, ms) { timers.set(ms, fn); return ms; }, clearTimeout(ms) { timers.delete(ms); },
     fetch: async (url, options) => {
       requests.push([url, options.method]);
+      const body = options.body && JSON.parse(options.body);
       let result = { fields: { projectId: 'beta', targetAgent: 'Claude', targetThread: '', relayTarget: 'Explicit' }, warnings: [] };
+      if (url === '/api/parse-card' && body.text.includes('Project:')) {
+        result.fields = parseRoutingCard(body.text, projects);
+      }
+      if (options.method === 'PATCH') {
+        const project = projects.find(p => url === '/api/projects/' + p.id + '/threads');
+        edits.push(body);
+        result = { ok: true, project: { ...project, threads: { ...project.threads, [body.agent]: body.thread } } };
+      }
       if (url === '/api/state') result = { projects, notifications: {}, tasks, unmatchedReports };
       if (url === '/api/config/reload') result = { ok: true, projectCount: projects.length, warnings: [] };
       return { ok: true, json: async () => result };
     },
   });
   await new Promise(resolve => setImmediate(resolve));
-  return { get, timers, document, clipboard, events, requests };
+  const change = (name, value) => {
+    get(name).value = value;
+    return get(name).dispatchEvent({ type: name === 'projectId' ? 'change' : 'input' });
+  };
+  const submit = (value = 'dispatch') => get('#create').dispatchEvent({
+    type: 'submit', submitter: { value }, preventDefault() {},
+  });
+  const guard = get('#guard');
+  const click = (parent, label) => parent.options.find(node => node.textContent === label).listeners.click();
+  return { get, timers, document, clipboard, events, requests, prompts, answers, copied, edits,
+    projects, guard, change, submit, click };
 }
+
+const duplicateBody = 'Review these sample changes';
+function priorTask(status, extra = {}) {
+  const stamp = '2026-04-12T10:00:00Z';
+  return {
+    ...input, instructionText: duplicateBody, id: 'old-' + status, status, title: 'Original ' + status,
+    createdAt: stamp, dispatchedAt: stamp, completedAt: stamp, relayedAt: stamp, relayCount: 2,
+    relayMode: 'summary_path', ...extra,
+  };
+}
+
+test('duplicate guard follows all four states in priority order, breaking ties by most recent update', async () => {
+  const { get, change, projects, events } = await page();
+  const guard = get('#dup-guard');
+  const show = tasks => events.dispatchEvent({ type: 'snapshot', data: JSON.stringify({
+    projects, tasks, unmatchedReports: [], notifications: {},
+  }) });
+  change('instructionText', '  REVIEW  these\r\n sample   changes ');
+  const tasks = ['RELAYED', 'QUEUED', 'RUNNING', 'READY_TO_RELAY'].map(state => priorTask(state));
+  const newer = priorTask('READY_TO_RELAY', {
+    id: 'updated', title: 'Most recent', createdAt: '2026-04-10T01:00:00Z', updatedAt: '2026-04-13T01:00:00Z',
+  });
+  show([newer, ...tasks]);
+  assert.match(guard.options[0].textContent, /Most recent/);
+  show([...tasks, newer]);
+  assert.match(guard.options[0].textContent, /Most recent/);
+  for (const message of [
+    /疑似重复.*Original READY_TO_RELAY.*已完成 · 未贴回/,
+    /疑似重复派发.*Original RUNNING.*运行中.*派发于.*\d{2}:\d{2}/,
+    /疑似重复建单.*Original QUEUED.*待派发/,
+    /历史已闭环.*Original RELAYED.*\d{2}:\d{2}.*已贴回.*共 2 次/,
+  ]) {
+    show(tasks);
+    assert.equal(guard.hidden, false);
+    assert.equal(guard['data-state'], tasks.at(-1).status);
+    assert.match(guard.options[0].textContent, message);
+    change('projectId', 'beta'); // Same shared mailbox, different project.
+    assert.equal(guard.hidden, true);
+    change('projectId', 'alpha');
+    assert.equal(guard.hidden, false);
+    tasks.pop();
+  }
+  show([]);
+  assert.equal(guard.hidden, true);
+});
+
+test('duplicate rules distinguish short text, globs, exact filenames and manual tasks', async () => {
+  const { get, change } = await page({ tasks: [
+    priorTask('RUNNING', { title: 'Short', instructionText: '123456789012345', expectedPattern: 'report-?.md' }),
+    priorTask('QUEUED', { title: 'Same title', instructionText: '1234567890123456', expectedPattern: '*.md' }),
+    priorTask('READY_TO_RELAY', { title: 'Precise', expectedPattern: 'output.md' }),
+    priorTask('RELAYED', { title: 'Manual', expectedPattern: '', targetAgent: 'Runner', relayMode: 'full_paste' }),
+  ] });
+  const guard = get('#dup-guard');
+  change('instructionText', '123456789012345');
+  assert.equal(guard.hidden, true);
+  change('instructionText', '1234567890123456');
+  assert.equal(guard['data-state'], 'QUEUED');
+  change('instructionText', '');
+  change('expectedPattern', 'report-?.md');
+  assert.equal(guard.hidden, true);
+  change('expectedPattern', '*.MD');
+  assert.equal(guard.hidden, true);
+  change('title', '  SAME   title  ');
+  assert.equal(guard['data-state'], 'QUEUED');
+  change('expectedPattern', 'other*.md');
+  assert.equal(guard.hidden, true);
+  change('expectedPattern', ' OUTPUT.md ');
+  assert.equal(guard['data-state'], 'READY_TO_RELAY');
+  change('title', 'manual');
+  change('expectedPattern', 'manual-*');
+  change('targetAgent', 'runner');
+  change('relayMode', 'full_paste');
+  assert.equal(guard.hidden, true);
+  change('expectedPattern', '  ');
+  assert.equal(guard['data-state'], 'RELAYED');
+  change('targetAgent', 'Other');
+  assert.equal(guard.hidden, true);
+  change('targetAgent', ' RUNNER ');
+  assert.equal(guard.hidden, false);
+  change('relayMode', 'ack_only');
+  assert.equal(guard.hidden, true);
+});
+
+test('parsed duplicate and missing session share one dispatch prompt and cancel before side effects', async () => {
+  const task = priorTask('READY_TO_RELAY', { projectId: 'gamma' });
+  const { get, timers, change, submit, copied, requests, prompts, answers, guard } = await page({ tasks: [task] });
+  change('#card', 'To: Codex / new-team\r\nProject: Gamma\r\nRelay To: Planner\r\n\r\n' + duplicateBody);
+  await timers.get(280)();
+  const duplicate = get('#dup-guard');
+  assert.equal(guard['data-state'], 'SESSION_MISSING');
+  assert.equal(duplicate['data-state'], 'READY_TO_RELAY');
+  const before = requests.length;
+  await submit('queue');
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /未贴回[\s\S]*完成于.*\d{2}:\d{2}[\s\S]*返工重跑/);
+  assert.doesNotMatch(prompts[0], /Codex/);
+  await submit();
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /未贴回[\s\S]*尚未登记 Codex[\s\S]*new-team[\s\S]*返工重跑/);
+  assert.equal(requests.length, before);
+  assert.deepEqual(copied, []);
+  answers.push(true);
+  await submit();
+  assert.equal(prompts.length, 3);
+  assert.deepEqual(copied, [duplicateBody]);
+  assert.deepEqual(requests.slice(before), [['/api/tasks', 'POST'], ['/api/state', 'GET']]);
+  assert.equal(duplicate.hidden, true);
+});
+
+test('duplicate alone prompts for both creation paths and allows an intentional queued rerun', async () => {
+  const { get, change, submit, copied, requests, prompts, answers } = await page({ tasks: [priorTask('QUEUED')] });
+  change('targetAgent', 'Codex');
+  change('instructionText', duplicateBody);
+  assert.equal(get('#guard')['data-state'], 'SESSION_OK');
+  await submit();
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /待派发[\s\S]*建单于.*\d{2}:\d{2}[\s\S]*返工重跑/);
+  assert.equal(requests.length, 1);
+  change('targetThread', 'different');
+  await submit();
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /待派发[\s\S]*different.*alpha-dev[\s\S]*返工重跑/);
+  assert.equal(requests.length, 1);
+  change('targetThread', 'alpha-dev');
+  answers.push(true);
+  await submit('queue');
+  assert.equal(prompts.length, 3);
+  assert.deepEqual(copied, []);
+  assert.deepEqual(requests[1], ['/api/tasks', 'POST']);
+  assert.equal(get('#dup-guard').hidden, true);
+  change('instructionText', duplicateBody);
+  assert.equal(get('#dup-guard').hidden, false);
+  get('#create').reset();
+  await Promise.resolve();
+  assert.equal(get('#dup-guard').hidden, true);
+});
+
+test('locate duplicate clears a conflicting filter, opens history and flashes the original card', async () => {
+  const task = priorTask('RELAYED');
+  const { get, change, click, timers, events, projects } = await page({ tasks: [task] });
+  change('title', 'New draft');
+  change('instructionText', duplicateBody);
+  const guard = get('#dup-guard');
+  get('#projects').options.find(button => button.options.some(span => span.textContent === 'Beta')).listeners.click();
+  assert.equal(get('#RELAYED').options.length, 0);
+  assert.equal(guard.options[1].type, 'button');
+  await click(guard, '定位原卡片');
+  assert.equal(get('.history').open, true);
+  assert.equal(get('#projects').options[0]['aria-pressed'], 'true');
+  const [card] = get('#RELAYED').options;
+  assert.equal(card.dataset.taskId, task.id);
+  assert.deepEqual(card.scroll, { behavior: 'smooth', block: 'center' });
+  assert.equal(card.classList.contains('flash'), true);
+  assert.equal(get('title').value, 'New draft');
+  events.dispatchEvent({ type: 'snapshot', data: JSON.stringify({
+    projects, tasks: [task], notifications: {}, unmatchedReports: [],
+  }) });
+  const [refreshed] = get('#RELAYED').options;
+  assert.equal(refreshed.classList.contains('flash'), true);
+  timers.get(1800)();
+  assert.equal(refreshed.classList.contains('flash'), false);
+});
+
+test('guard warns about absent projects and directories and never copies for a missing selection', async () => {
+  const { guard, get, change, submit, timers, prompts, copied, requests, projects, events } = await page();
+  change('#card', 'To: Claude Code / test-review\r\nProject: New Team\r\n\r\nDraft');
+  await timers.get(280)();
+  assert.equal(guard['data-state'], 'PROJECT_MISSING');
+  assert.match(guard.options[0].textContent, /项目「New Team」尚未在 config.json 登记/);
+  await submit();
+  assert.match(prompts[0], /New Team[\s\S]*Claude Code · test-review/);
+  assert.deepEqual(copied, []);
+  assert.ok(!requests.some(([url]) => url === '/api/tasks'));
+  const added = { id: 'new', name: 'New Team', watcherStatus: 'WATCHING', threads: { claude: 'test-review' } };
+  projects[1].watcherStatus = 'MISSING_DIR';
+  events.dispatchEvent({ type: 'snapshot', data: JSON.stringify({
+    projects: [...projects, added], notifications: {}, tasks: [], unmatchedReports: [],
+  }) });
+  assert.equal(get('projectId').value, 'new');
+  assert.equal(get('instructionText').value, 'Draft');
+  assert.equal(guard['data-state'], 'SESSION_OK');
+  change('#card', '');
+  change('projectId', '');
+  assert.equal(guard['data-state'], 'PROJECT_MISSING');
+  change('targetThread', '');
+  change('projectId', 'beta');
+  assert.equal(get('targetThread').value, 'beta-review');
+  assert.equal(guard['data-state'], 'DIR_MISSING');
+  assert.match(guard.options[0].textContent, /Beta.*MISSING_DIR/);
+});
+
+test('missing session blocks copy and creation on cancel, permits confirmation and one-click registration', async () => {
+  const { guard, get, change, submit, prompts, answers, copied, edits, requests, click } = await page();
+  const draft = () => {
+    change('projectId', 'gamma');
+    change('targetAgent', 'Codex');
+    change('targetThread', 'CI/CD');
+    change('instructionText', 'Do work');
+  };
+  draft();
+  assert.equal(guard['data-state'], 'SESSION_MISSING');
+  assert.match(guard.options[0].textContent, /Gamma.*Codex/);
+  await submit();
+  assert.match(prompts[0], /Gamma · Codex · CI\/CD/);
+  assert.deepEqual(copied, []);
+  assert.equal(requests.length, 1);
+  answers.push(true);
+  await submit();
+  assert.deepEqual(copied, ['Do work']);
+  assert.deepEqual(requests[1], ['/api/tasks', 'POST']);
+  draft();
+  await click(guard, '已建好 · 登记此会话');
+  assert.deepEqual(requests.at(-1), ['/api/projects/gamma/threads', 'PATCH']);
+  assert.deepEqual(edits, [{ agent: 'codex', thread: 'CI/CD' }]);
+  assert.equal(guard['data-state'], 'SESSION_OK');
+  assert.match(get('#toast').textContent, /已登记/);
+  change('targetThread', 'ci/cd');
+  assert.equal(guard['data-state'], 'SESSION_OK');
+  await submit();
+  assert.equal(prompts.length, 2);
+  assert.deepEqual(copied, ['Do work', 'Do work']);
+});
+
+test('mismatch allows restoring or updating a Claude Code session and external agents bypass confirmation', async () => {
+  const { guard, get, change, submit, prompts, copied, edits, click } = await page();
+  change('projectId', 'beta');
+  change('targetAgent', 'Claude Code');
+  assert.equal(get('targetThread').value, 'beta-review');
+  assert.equal(guard['data-state'], 'SESSION_OK');
+  change('targetThread', 'review-new');
+  change('instructionText', 'Check');
+  assert.equal(guard['data-state'], 'SESSION_MISMATCH');
+  await submit();
+  assert.match(prompts[0], /review-new.*Claude Code.*beta-review[\s\S]*Beta/);
+  assert.deepEqual(copied, []);
+  await click(guard, '改用已登记会话');
+  assert.equal(get('targetThread').value, 'beta-review');
+  assert.equal(guard['data-state'], 'SESSION_OK');
+  assert.deepEqual(edits, []);
+  change('targetThread', 'review-new');
+  await click(guard, '更新登记为此会话');
+  assert.deepEqual(edits, [{ agent: 'claude', thread: 'review-new' }]);
+  assert.equal(guard['data-state'], 'SESSION_OK');
+  change('targetAgent', 'Runner');
+  assert.equal(guard.hidden, true);
+  await submit();
+  assert.equal(prompts.length, 1);
+  assert.deepEqual(copied, ['Check']);
+  change('projectId', 'alpha');
+  change('targetAgent', 'AGY');
+  assert.equal(get('targetThread').value, 'alpha-hub');
+  assert.equal(guard['data-state'], 'SESSION_OK');
+});
+
+test('queued cards check their own project and thread before copying or dispatching', async () => {
+  const tasks = ['gamma', 'alpha', 'beta'].map((id, i) => ({
+    ...input, id, projectId: id, status: 'QUEUED', targetAgent: 'Codex',
+    targetThread: i === 2 ? 'BETA-DEV' : 'other', instructionText: id,
+  }));
+  const { get, requests, copied, prompts, answers, click } = await page({ tasks });
+  const cards = () => get('#QUEUED').options;
+  const warning = i => cards()[i].options.find(node => node.className === 'warning')?.textContent;
+  const dispatch = i => click(cards()[i].options.at(-1), '复制指令并标为已发出');
+  assert.match(warning(0), /未登记 Codex/);
+  assert.match(warning(1), /other.*alpha-dev.*不一致/);
+  assert.equal(warning(2), undefined);
+  await dispatch(0);
+  await dispatch(1);
+  assert.match(prompts[0], /Gamma · Codex · other/);
+  assert.match(prompts[1], /Alpha · Codex · other/);
+  assert.deepEqual(copied, []);
+  assert.ok(requests.every(([, method]) => method === 'GET'));
+  answers.push(true);
+  await dispatch(0);
+  await dispatch(2);
+  assert.equal(prompts.length, 3);
+  assert.deepEqual(copied, ['gamma', 'beta']);
+  assert.deepEqual(requests.filter(([, method]) => method === 'POST'), [
+    ['/api/tasks/gamma/dispatch', 'POST'], ['/api/tasks/beta/dispatch', 'POST'],
+  ]);
+});
 
 test('live snapshots update project lists and defaults without clearing drafts or overriding edits', async () => {
   const { get, events, requests } = await page();

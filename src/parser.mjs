@@ -23,7 +23,7 @@ export function matchFilenamePattern(fileName, pattern) {
 }
 
 const triad = /^(?<date>\d{4}-\d{2}-\d{2})_(?<seq>\d{2,3})_(?<agent>[a-z0-9-]+)_(?<slug>[a-z0-9][a-z0-9._-]*)\.md$/i;
-const legacy = /^(?<date>\d{8})-(?<time>\d{6})_(?<tag>[a-z0-9-]+)_(?<agent>[a-z0-9-]+)_(?<type>[a-z0-9][a-z0-9._-]*)\.md$/i;
+const legacy = /^(?<date>\d{8})-(?<time>\d{6})_(?<tag>[a-z0-9.-]+)_(?<agent>[a-z0-9-]+)_(?<type>[a-z0-9][a-z0-9._-]*)\.md$/i;
 
 export function parseReportFilename(fileName) {
   const current = triad.exec(fileName);
@@ -66,7 +66,7 @@ function triadHealth(tail) {
 }
 
 function legacyHealth(tail) {
-  const match = /^Session Health:[ \t]*(OK|SUGGEST_ROTATE(?:[ \t]*\(([^)]*)\))?)[ \t]*\r?$/im.exec(tail);
+  const match = /^Session Health[:：][ \t]*(OK|SUGGEST_ROTATE(?:[ \t]*[(（]([^)）]*)[)）])?)[ \t]*\r?$/im.exec(tail);
   if (!match) return null;
   const raw = match[1];
   return /^OK$/i.test(raw)
@@ -133,9 +133,18 @@ function relayMode(value) {
   }
 }
 
+export function normalizeAgentKey(name) {
+  if (typeof name !== 'string') return null;
+  const agent = name.trim();
+  if (/^codex\b/i.test(agent)) return 'codex';
+  if (/^claude(?:\s*code)?\b/i.test(agent)) return 'claude';
+  if (/^(?:antigravity|agy)\b/i.test(agent)) return 'antigravity';
+  return null;
+}
+
 export function parseRoutingCard(text, projects = []) {
   const card = {
-    targetAgent: '', targetThread: '', projectId: '', expectedPattern: '',
+    targetAgent: '', targetThread: '', projectId: '', projectHint: '', expectedPattern: '',
     relayTarget: '', relayMode: '', title: '', instructionText: '',
   };
   let project;
@@ -173,6 +182,7 @@ export function parseRoutingCard(text, projects = []) {
       card.targetAgent = parts ? parts[1].trim() : value;
       card.targetThread = parts ? parts[2].trim() : '';
     } else if (field === 'project') {
+      card.projectHint = value;
       project = projects.find(p => [p.id, p.name].some(s => s?.toLowerCase() === value.toLowerCase()));
       card.projectId = project?.id ?? '';
     } else if (field === 'expectedPattern') {

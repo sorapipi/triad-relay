@@ -97,6 +97,18 @@ form {
 label { display: grid; align-content: start; gap: 6px; color: #c7d2e3; font-size: 13px; font-weight: 500 }
 label :is(input, select, textarea) { color: var(--text); font-weight: 400 }
 .form-actions { flex-wrap: wrap; justify-content: flex-end }
+#guard, #dup-guard {
+  grid-column: 1 / -1; display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+  border-radius: 7px; border-left: 3px solid currentColor; padding: 9px 12px;
+  font-size: 13px; color: var(--amber); background: #392d20;
+}
+:is(#guard, #dup-guard) span { flex: 1 1 320px; overflow-wrap: anywhere }
+:is(#guard, #dup-guard) button { min-height: 32px; padding: 5px 10px; color: var(--text) }
+#guard[data-state="PROJECT_MISSING"], #guard[data-state="SESSION_MISSING"],
+#dup-guard[data-state="READY_TO_RELAY"], #dup-guard[data-state="RUNNING"] {
+  color: var(--red); background: #361e28;
+}
+#guard[data-state="SESSION_OK"] { color: var(--mint); background: #11302e }
 #hint { color: var(--muted); font-size: 12px; margin-right: auto }
 #hint.warning, .warning, .YELLOW, .tray h2 { color: var(--amber) }
 .board { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 18px; margin: 22px 0 18px }
@@ -148,6 +160,10 @@ h3 { font-size: 16px; line-height: 1.45; color: var(--text) }
 #hint.warning { padding: 0; background: transparent }
 pre { font: 12px/1.7 var(--mono); white-space: pre-wrap; background: #0b171b; border-radius: 7px; padding: 10px; max-height: 220px; overflow: auto }
 .history article { filter: grayscale(.85); background: #141b25 }
+article.flash {
+  filter: none; border-color: var(--amber); outline: 2px solid var(--amber);
+  outline-offset: 2px; box-shadow: 0 0 18px #ffc47045;
+}
 .history h3 { color: #bbc5d5 }
 #toast {
   position: fixed; z-index: 2; left: 50%; bottom: 26px; transform: translateX(-50%);

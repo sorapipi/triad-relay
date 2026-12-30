@@ -1,4 +1,6 @@
-import { readFile } from 'node:fs/promises';
+import { open, readFile, rename, rm, stat } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
 
 export const VALID_RELAY_MODES = Object.freeze(['ack_only', 'summary_path', 'full_paste']);
@@ -55,12 +57,12 @@ export function groupInboxes(projects) {
   return { groups: [...groups.values()], byProject };
 }
 
-const threadKeys = ['orchestratorHub', 'antigravity', 'codex', 'claude'];
+export const THREAD_KEYS = Object.freeze(['orchestratorHub', 'antigravity', 'codex', 'claude']);
 
 export function publicThreads(threads) {
   if (!isObject(threads)) return undefined;
   const result = {};
-  for (const key of threadKeys) {
+  for (const key of THREAD_KEYS) {
     const value = threads[key];
     // Slashes in titles such as CI/CD are ordinary text.
     if (Object.hasOwn(threads, key) && typeof value === 'string' &&
@@ -128,12 +130,48 @@ export function validateConfig(rawConfig, baseDir = process.cwd()) {
   return config;
 }
 
-export async function loadConfig(configPath) {
+export async function readConfigSource(configPath) {
   try {
     const text = await readFile(configPath, 'utf8');
-    return validateConfig(JSON.parse(text.replace(/^\uFEFF/, '')), path.dirname(path.resolve(configPath)));
+    return { text, raw: JSON.parse(text.replace(/^\uFEFF/, '')) };
   } catch (error) {
-    if (error instanceof ConfigError) throw error;
     throw new ConfigError(`Cannot load configuration: ${error.message}`, { cause: error });
+  }
+}
+
+export async function loadConfig(configPath) {
+  const { raw } = await readConfigSource(configPath);
+  return validateConfig(raw, path.dirname(path.resolve(configPath)));
+}
+
+// Use the unexpanded JSON so relative paths and private extension fields survive.
+export async function saveConfigSource(configPath, { text, raw }) {
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const output = (text.startsWith('\uFEFF') ? '\uFEFF' : '') +
+    JSON.stringify(raw, null, 2).replaceAll('\n', eol) + eol;
+  const temp = `${configPath}.${randomUUID()}.tmp`;
+  const { mode } = await stat(configPath);
+  const handle = await open(temp, 'wx', mode & 0o777);
+  try {
+    try {
+      await handle.writeFile(output, 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    for (let attempt = 0; ; attempt++) {
+      try {
+        // An editor can save independently of the server's reload queue.
+        if (await readFile(configPath, 'utf8') !== text) throw new ConfigError('Configuration changed');
+        await rename(temp, configPath);
+        return output;
+      } catch (error) {
+        if (!['EBUSY', 'EPERM'].includes(error.code) || attempt >= 5) throw error;
+        await delay(10 * 2 ** attempt);
+      }
+    }
+  } catch (error) {
+    await rm(temp, { force: true });
+    throw error;
   }
 }

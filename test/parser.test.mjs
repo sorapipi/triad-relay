@@ -6,7 +6,7 @@ import path from 'node:path';
 import { ConfigError, DEFAULT_CONFIG, loadConfig, normalizeDirKey, validateConfig } from '../src/config.mjs';
 import {
   globToRegExp, matchFilenamePattern, parseReportFilename, inspectReportCompleteness,
-  parseReport, parseRoutingCard, buildRelayPayload,
+  normalizeAgentKey, parseReport, parseRoutingCard, buildRelayPayload,
 } from '../src/parser.mjs';
 
 const fixture = name => readFile(new URL('./fixtures/' + name, import.meta.url), 'utf8');
@@ -104,6 +104,9 @@ test('two report filename schemas require full matches', () => {
   assert.deepEqual(parseReportFilename(ok), {
     format: 'legacy_ts', date: '20260412', time: '120000', tag: 'demo', agent: 'runner', type: 'pass',
   });
+  assert.deepEqual(parseReportFilename('20260412-120000_00.5-p1_runner_pass.md'), {
+    format: 'legacy_ts', date: '20260412', time: '120000', tag: '00.5-p1', agent: 'runner', type: 'pass',
+  });
   assert.equal(parseReportFilename('2026-04-12_1_runner_check.md').format, 'unknown');
 });
 
@@ -154,7 +157,13 @@ test('legacy status normalization and unknown Markdown fallback', async () => {
   });
   assert.match(long.summary, /评级/);
   assert.ok(parseReport('other.md', 'Session Health: suggest_rotate\r\n').isComplete);
+  const fullwidth = parseReport(ok, 'Session Health: SUGGEST_ROTATE（中文原因）\r\n');
+  assert.equal(fullwidth.isComplete, true);
+  assert.deepEqual(fullwidth.health, {
+    status: 'YELLOW', raw: 'SUGGEST_ROTATE（中文原因）', reason: '中文原因', needsRotation: true,
+  });
   assert.equal(parseReport(ok, 'Session Health: SUGGEST_ROTATE(incomplete').isComplete, false);
+  assert.equal(parseReport(ok, 'Session Health: SUGGEST_ROTATE（未闭合').isComplete, false);
   assert.equal(parseReport(ok, '## Session Health\nGREEN').isComplete, false);
 });
 
@@ -162,7 +171,8 @@ test('routing card preserves Markdown and distinguishes field decoration from wi
   const lf = (await fixture('routing-card.txt')).replace(/\r\n/g, '\n');
   for (const text of [lf, lf.replace(/\r?\n/g, '\r\n')]) {
     assert.deepEqual(parseRoutingCard(text, [project]), {
-      targetAgent: 'Runner', targetThread: 'demo-run', projectId: project.id, expectedPattern: '*_runner_*.md',
+      targetAgent: 'Runner', targetThread: 'demo-run', projectId: project.id, projectHint: 'Demo Solver',
+      expectedPattern: '*_runner_*.md',
       relayTarget: 'Planner', relayMode: 'summary_path', title: '验证合成数据', instructionText: text.split(/---\r?\n/)[1],
     });
   }
@@ -179,6 +189,21 @@ test('routing card preserves Markdown and distinguishes field decoration from wi
     assert.equal(card.relayMode, 'full_paste');
     assert.equal(card.instructionText, '执行\n后续');
     assert.equal(card.targetThread, 'abc');
+  }
+});
+
+test('guard agent keys require a word boundary and preserve unknown project hints', () => {
+  for (const [name, key] of [
+    ['Codex', 'codex'], [' codex CLI ', 'codex'], ['Claude', 'claude'], ['Claude Code', 'claude'],
+    ['CLAUDECODE', 'claude'], ['Antigravity', 'antigravity'], ['AGY', 'antigravity'],
+    ['codexx', null], ['Claudeish', null], ['AGY2', null], ['Runner', null], [undefined, null],
+  ]) assert.equal(normalizeAgentKey(name), key);
+  for (const newline of ['\n', '\r\n']) {
+    const card = parseRoutingCard(['To: Claude Code', '项目：New Team', '', 'Body'].join(newline), [project]);
+    assert.equal(card.projectHint, 'New Team');
+    assert.equal(card.projectId, '');
+    assert.equal(parseRoutingCard('Project: DEMO-SOLVER', [project]).projectHint, 'DEMO-SOLVER');
+    assert.equal(parseRoutingCard('To: Codex').projectHint, '');
   }
 });
 
