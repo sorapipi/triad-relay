@@ -381,18 +381,42 @@ function renderGuard() {
 
 const projectDialog = $('#project-dialog');
 const projectForm = $('#project-form');
-const prefixes = { OpenSource: '[OSS] ', PhD: '[PhD] ' };
-const prefixPattern = /^\[(OSS|PhD)\]\s*/i;
+const builtinPrefixes = [
+  { value: '', label: '无前缀', prefix: '' },
+  { value: 'OpenSource', label: '[OSS]', prefix: '[OSS] ' },
+  { value: 'PhD', label: '[PhD]', prefix: '[PhD] ' },
+];
+const prefixPattern = /^\[([^\[\]\x00-\x1f\x7f-\x9f]{1,24})\]\s*/;
 const palette = ['#55e2bf', '#77adff', '#ffc470', '#c4a1ff', '#fa8da7', '#68d9f1', '#badb77', '#f99e64'];
 let customId = false;
 let threadDraft = {};
 let savingProject = false;
 let awaitingProjectCount;
+let activePrefixes = builtinPrefixes;
 
-function categoryOf({ name, category }) {
-  const label = (prefixPattern.exec(name)?.[1] || category || '').toLowerCase();
-  if (label === 'oss' || label === 'opensource') return 'OpenSource';
-  return label === 'phd' ? 'PhD' : '';
+function tagOf(name) {
+  return prefixPattern.exec(String(name ?? '').trim())?.[1]?.trim() || '';
+}
+
+function prefixEntries() {
+  const entries = [...builtinPrefixes];
+  const seen = new Set(['', 'oss', 'opensource', 'phd']);
+  for (const project of model?.projects || []) {
+    const tag = tagOf(project.name);
+    const key = tag.toLowerCase();
+    if (!tag || seen.has(key)) continue;
+    seen.add(key);
+    entries.push({ value: tag, label: `[${tag}]`, prefix: `[${tag}] ` });
+  }
+  return entries;
+}
+
+function categoryOf({ name, category }, entries = activePrefixes) {
+  const raw = tagOf(name) || String(category ?? '').trim();
+  const key = raw.toLowerCase();
+  if (key === 'oss' || key === 'opensource') return 'OpenSource';
+  if (key === 'phd') return 'PhD';
+  return entries.find(item => item.value && item.value.toLowerCase() === key)?.value || '';
 }
 
 function suggestReference() {
@@ -452,6 +476,8 @@ function openProjectDialog(projectHint = '') {
   projectForm.reset();
   customId = false;
   $('#project-error').hidden = true;
+  activePrefixes = prefixEntries();
+  $('#new-prefix').replaceChildren(...activePrefixes.map(item => option(item.value, item.label)));
   $('#new-name').value = projectHint.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').trim().slice(0, 80);
   $('#new-prefix').value = categoryOf({ name: $('#new-name').value });
   $('#new-id').value = suggestId();
@@ -485,7 +511,8 @@ $('#new-id').addEventListener('input', () => {
 });
 $('#new-prefix').addEventListener('change', () => {
   const name = $('#new-name');
-  name.value = (prefixes[$('#new-prefix').value] || '') + name.value.trim().replace(prefixPattern, '');
+  const chosen = activePrefixes.find(item => item.value === $('#new-prefix').value)?.prefix || '';
+  name.value = chosen + name.value.trim().replace(prefixPattern, '');
   suggestReference();
   updateName();
 });

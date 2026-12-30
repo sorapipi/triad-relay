@@ -1137,6 +1137,26 @@ test('toolbar project dialog switches modes, supports retry, and handles a snaps
   assert.equal(guard['data-state'], 'SESSION_MISSING');
 });
 
+test('project dialog collects existing custom bracket prefixes and matches sibling references', async () => {
+  const { get, projects, events, click, change } = await page();
+  events.dispatchEvent({ type: 'snapshot', data: JSON.stringify({
+    projects: [
+      ...projects,
+      { id: 'constellation', name: '[Game] Constellation', color: '#77adff', defaultRelayMode: 'summary_path', watcherStatus: 'WATCHING', inboxGroup: 'constellation' },
+    ],
+    notifications: {}, tasks: [], unmatchedReports: [],
+  }) });
+  await click(get('#projects'), '+ 新增项目');
+  const prefixValues = get('#new-prefix').options.map(item => item.value);
+  assert.deepEqual(prefixValues, ['', 'OpenSource', 'PhD', 'Game']);
+  change('#new-name', 'Starlight');
+  get('#new-prefix').value = 'Game';
+  get('#new-prefix').dispatchEvent({ type: 'change' });
+  assert.equal(get('#new-name').value, '[Game] Starlight');
+  assert.equal(get('#new-id').value, 'starlight');
+  assert.equal(get('#new-reference').value, 'constellation');
+});
+
 const duplicateBody = 'Review these sample changes';
 function priorTask(status, extra = {}) {
   const stamp = '2026-04-12T10:00:00Z';
